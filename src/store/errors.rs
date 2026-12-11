@@ -1,5 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+use crate::proto::coprocessor;
 use crate::proto::kvrpcpb;
 use crate::Error;
 
@@ -62,6 +63,7 @@ has_region_error!(kvrpcpb::RawScanResponse);
 has_region_error!(kvrpcpb::RawBatchScanResponse);
 has_region_error!(kvrpcpb::RawCasResponse);
 has_region_error!(kvrpcpb::RawCoprocessorResponse);
+has_region_error!(coprocessor::Response);
 
 macro_rules! has_key_error {
     ($type:ty) => {
@@ -210,6 +212,18 @@ fn extract_errors(
         None
     } else {
         Some(errors)
+    }
+}
+
+impl HasKeyErrors for coprocessor::Response {
+    fn key_errors(&mut self) -> Option<Vec<Error>> {
+        if self.other_error.is_empty() {
+            None
+        } else {
+            Some(vec![Error::KvError {
+                message: std::mem::take(&mut self.other_error),
+            }])
+        }
     }
 }
 

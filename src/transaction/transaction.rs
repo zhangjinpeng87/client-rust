@@ -33,6 +33,8 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::Buffer;
 use crate::transaction::lock::format_key_for_log;
 use crate::transaction::lowering::*;
+use crate::transaction::requests::new_coprocessor_request;
+use crate::transaction::requests::CoprocessorResponse;
 use crate::BoundRange;
 use crate::Error;
 use crate::Key;
@@ -477,6 +479,63 @@ impl<PdC: PdClient> Transaction<PdC> {
     ) -> Result<impl Iterator<Item = KvPair>> {
         debug!("invoking transactional scan request");
         self.scan_inner(range, limit, false, false).await
+    }
+
+    /// Send a coprocessor request of type `tp` over `range`, read at this
+    /// transaction's start timestamp.
+    ///
+    /// The request is split along Region boundaries and each Region runs it
+    /// over its part of the range. Responses come back in key order, one per
+    /// Region. Locks met by a Region are resolved and that Region is retried.
+    ///
+    /// The request sees only committed data: writes buffered in this
+    /// transaction are not visible to it. A caller that has buffered writes
+    /// in `range` must not use it.
+    ///
+    /// `paging_size`, when not zero, asks each Region to stop after that many
+    /// keys; a Region that stops early sets
+    /// [`CoprocessorResponse::resume_key`] to the first key it did not
+    /// process.
+    pub async fn coprocessor(
+        &mut self,
+        tp: i64,
+        data: Vec<u8>,
+        range: impl Into<BoundRange>,
+        paging_size: u64,
+    ) -> Result<Vec<CoprocessorResponse>> {
+        debug!("invoking transactional coprocessor request");
+        self.check_allow_operation().await?;
+        let timestamp = self.timestamp.clone();
+        let keyspace = self.keyspace;
+        let (start, end) = range
+            .into()
+            .encode_keyspace(keyspace, KeyMode::Txn)
+            .into_keys();
+        let request = new_coprocessor_request(
+            tp,
+            data,
+            start.into(),
+            end.unwrap_or_default().into(),
+            timestamp.version(),
+            paging_size,
+        );
+        let plan = PlanBuilder::new(self.rpc.clone(), keyspace, request)
+            .resolve_lock(
+                timestamp,
+                self.options.retry_options.lock_backoff.clone(),
+                keyspace,
+            )
+            .retry_multi_region(self.options.retry_options.region_backoff.clone())
+            .merge(Collect)
+            .plan();
+        let responses = plan.execute().await?;
+        Ok(responses
+            .into_iter()
+            .map(|mut resp| {
+                resp.resume_key = resp.resume_key.map(|k| k.truncate_keyspace(keyspace));
+                resp
+            })
+            .collect())
     }
 
     /// Create a new 'scan' request that only returns the keys.
@@ -2268,5 +2327,58 @@ mod tests {
             Err(crate::Error::InvalidTransactionType)
         ));
         txn.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_coprocessor_splits_by_region_in_key_order() {
+        use crate::proto::coprocessor;
+
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<coprocessor::Request>()
+                    .expect("coprocessor request");
+                assert_eq!(req.tp, 201);
+                assert_eq!(req.data, b"plan".to_vec());
+                assert_eq!(req.start_ts, Timestamp::from_version(42).version());
+                assert_eq!(req.paging_size, 7);
+                assert_eq!(req.ranges.len(), 1);
+                let range = req.ranges[0].clone();
+                let mut resp = coprocessor::Response {
+                    data: range.start.clone(),
+                    ..Default::default()
+                };
+                // The middle Region stops early.
+                if range.start == vec![10] {
+                    resp.range = Some(coprocessor::KeyRange {
+                        start: range.start,
+                        end: vec![20],
+                    });
+                }
+                Ok(Box::new(resp) as Box<dyn Any>)
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(42),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let resps = txn
+            .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7)
+            .await
+            .unwrap();
+        let got: Vec<_> = resps
+            .iter()
+            .map(|r| (r.data.clone(), r.resume_key.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (vec![5], None),
+                (vec![10], Some(vec![20u8].into())),
+                (vec![250, 250], None),
+            ]
+        );
     }
 }

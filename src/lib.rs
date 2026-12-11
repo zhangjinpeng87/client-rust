@@ -162,6 +162,8 @@ pub use crate::transaction::CheckLevel;
 #[doc(inline)]
 pub use crate::transaction::Client as TransactionClient;
 #[doc(inline)]
+pub use crate::transaction::CoprocessorResponse;
+#[doc(inline)]
 pub use crate::transaction::ProtoLockInfo;
 #[doc(inline)]
 pub use crate::transaction::Scanner;

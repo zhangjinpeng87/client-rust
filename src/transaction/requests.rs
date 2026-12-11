@@ -1362,3 +1362,88 @@ mod tests {
         }
     }
 }
+
+/// A transactional coprocessor request over one key range, read at
+/// `start_ts`. The request is split along Region boundaries; each Region's
+/// response is returned in key order.
+pub fn new_coprocessor_request(
+    tp: i64,
+    data: Vec<u8>,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    start_ts: u64,
+    paging_size: u64,
+) -> crate::proto::coprocessor::Request {
+    let mut req = crate::proto::coprocessor::Request::default();
+    req.tp = tp;
+    req.data = data;
+    req.start_ts = start_ts;
+    req.paging_size = paging_size;
+    req.ranges = vec![crate::proto::coprocessor::KeyRange {
+        start: start_key,
+        end: end_key,
+    }];
+    req
+}
+
+impl KvRequest for crate::proto::coprocessor::Request {
+    type Response = crate::proto::coprocessor::Response;
+}
+
+impl Shardable for crate::proto::coprocessor::Request {
+    type Shard = (Vec<u8>, Vec<u8>);
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
+        let range = self.ranges.first().cloned().unwrap_or_default();
+        region_stream_for_range((range.start, range.end), pd_client.clone())
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
+        self.ranges = vec![crate::proto::coprocessor::KeyRange {
+            start: shard.0,
+            end: shard.1,
+        }];
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> crate::Result<()> {
+        self.set_leader(&store.region_with_leader)
+    }
+}
+
+impl HasLocks for crate::proto::coprocessor::Response {
+    fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
+        self.locked.take().into_iter().collect()
+    }
+}
+
+/// One Region's response to a coprocessor request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoprocessorResponse {
+    /// The response payload.
+    pub data: Vec<u8>,
+    /// Set when the Region stopped before the end of its part of the
+    /// request range: the first key it did not process.
+    pub resume_key: Option<crate::Key>,
+}
+
+impl Merge<crate::proto::coprocessor::Response> for Collect {
+    type Out = Vec<CoprocessorResponse>;
+
+    fn merge(
+        &self,
+        input: Vec<crate::Result<crate::proto::coprocessor::Response>>,
+    ) -> crate::Result<Self::Out> {
+        input
+            .into_iter()
+            .map(|resp| {
+                resp.map(|resp| CoprocessorResponse {
+                    data: resp.data,
+                    resume_key: resp.range.map(|r| r.end.into()),
+                })
+            })
+            .collect()
+    }
+}
