@@ -63,10 +63,11 @@ impl Snapshot {
         data: Vec<u8>,
         range: impl Into<BoundRange>,
         paging_size: u64,
+        max_regions: usize,
     ) -> Result<Vec<crate::transaction::CoprocessorResponse>> {
         debug!("invoking coprocessor request on snapshot");
         self.transaction
-            .coprocessor(tp, data, range, paging_size)
+            .coprocessor(tp, data, range, paging_size, max_regions)
             .await
     }
 

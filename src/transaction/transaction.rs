@@ -496,12 +496,20 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// keys; a Region that stops early sets
     /// [`CoprocessorResponse::resume_key`] to the first key it did not
     /// process.
+    ///
+    /// `max_regions`, when not zero, sends the request only to the first
+    /// `max_regions` Regions of the range (by the Region cache). If the range
+    /// goes on past them, the last response's `resume_key` is the end of the
+    /// part covered (unless that Region already stopped earlier), so callers
+    /// that need only a few results, such as a limit, can continue Region
+    /// batch by Region batch instead of contacting every Region at once.
     pub async fn coprocessor(
         &mut self,
         tp: i64,
         data: Vec<u8>,
         range: impl Into<BoundRange>,
         paging_size: u64,
+        max_regions: usize,
     ) -> Result<Vec<CoprocessorResponse>> {
         debug!("invoking transactional coprocessor request");
         self.check_allow_operation().await?;
@@ -511,11 +519,30 @@ impl<PdC: PdClient> Transaction<PdC> {
             .into()
             .encode_keyspace(keyspace, KeyMode::Txn)
             .into_keys();
+        let mut end = end.unwrap_or_default();
+        // The end of the first `max_regions` Regions, when it is inside the
+        // range.
+        let mut clipped = None;
+        if max_regions > 0 {
+            let mut at = start.clone();
+            for _ in 0..max_regions {
+                let region_end = self.rpc.region_for_key(&at).await?.end_key();
+                if region_end.is_empty() || (!end.is_empty() && region_end >= end) {
+                    at = end.clone();
+                    break;
+                }
+                at = region_end;
+            }
+            if at != end {
+                end = at.clone();
+                clipped = Some(at);
+            }
+        }
         let request = new_coprocessor_request(
             tp,
             data,
             start.into(),
-            end.unwrap_or_default().into(),
+            end.into(),
             timestamp.version(),
             paging_size,
         );
@@ -528,7 +555,17 @@ impl<PdC: PdClient> Transaction<PdC> {
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
             .merge(Collect)
             .plan();
-        let responses = plan.execute().await?;
+        let mut responses = plan.execute().await?;
+        if let Some(resume) = clipped {
+            match responses.last_mut() {
+                Some(last) if last.resume_key.is_none() => last.resume_key = Some(resume),
+                Some(_) => {}
+                None => responses.push(CoprocessorResponse {
+                    data: Vec::new(),
+                    resume_key: Some(resume),
+                }),
+            }
+        }
         Ok(responses
             .into_iter()
             .map(|mut resp| {
@@ -2365,7 +2402,7 @@ mod tests {
             Keyspace::Disable,
         );
         let resps = txn
-            .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7)
+            .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7, 0)
             .await
             .unwrap();
         let got: Vec<_> = resps
@@ -2380,5 +2417,33 @@ mod tests {
                 (vec![250, 250], None),
             ]
         );
+
+        // At most `max_regions` Regions; the end of the covered part is the
+        // resume key unless the last Region stopped earlier by itself.
+        let capped = |n| {
+            let mut txn = Transaction::new(
+                Timestamp::from_version(42),
+                txn.rpc.clone(),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            async move {
+                let resps = txn
+                    .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7, n)
+                    .await
+                    .unwrap();
+                resps
+                    .iter()
+                    .map(|r| (r.data.clone(), r.resume_key.clone()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(capped(1).await, vec![(vec![5], Some(vec![10u8].into()))]);
+        assert_eq!(
+            capped(2).await,
+            vec![(vec![5], None), (vec![10], Some(vec![20u8].into()))]
+        );
+        assert_eq!(capped(3).await, got);
+        assert_eq!(capped(9).await, got);
     }
 }
