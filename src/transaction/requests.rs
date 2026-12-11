@@ -1419,6 +1419,20 @@ impl HasLocks for crate::proto::coprocessor::Response {
     }
 }
 
+/// Limits of a coprocessor request; see
+/// [`Transaction::coprocessor`](crate::Transaction::coprocessor). Zero means
+/// no limit for `paging_size` and `max_regions`, and the default for
+/// `concurrency`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoprocessorOptions {
+    /// Keys a Region scans before it stops and returns.
+    pub paging_size: u64,
+    /// Regions of the range the request is sent to.
+    pub max_regions: usize,
+    /// Regions running the request at once.
+    pub concurrency: usize,
+}
+
 /// One Region's response to a coprocessor request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoprocessorResponse {

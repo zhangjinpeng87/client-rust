@@ -242,9 +242,22 @@ where
                 preserve_region_results: flags.preserve_region_results,
                 terminal_on_undetermined: flags.terminal_on_undetermined,
                 terminal_on_dispatch_error: flags.terminal_on_dispatch_error,
+                concurrency: 0,
             },
             phantom: PhantomData,
         }
+    }
+}
+
+impl<PdC: PdClient, P: Plan + Shardable> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted>
+where
+    P::Result: HasKeyErrors + HasRegionError,
+{
+    /// Keep at most `n` Region requests in flight at once; `0` keeps the
+    /// default.
+    pub fn concurrency(mut self, n: usize) -> Self {
+        self.plan.concurrency = n;
+        self
     }
 }
 

@@ -34,6 +34,7 @@ use crate::transaction::buffer::Buffer;
 use crate::transaction::lock::format_key_for_log;
 use crate::transaction::lowering::*;
 use crate::transaction::requests::new_coprocessor_request;
+use crate::transaction::requests::CoprocessorOptions;
 use crate::transaction::requests::CoprocessorResponse;
 use crate::BoundRange;
 use crate::Error;
@@ -492,25 +493,34 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// transaction are not visible to it. A caller that has buffered writes
     /// in `range` must not use it.
     ///
-    /// `paging_size`, when not zero, asks each Region to stop after that many
-    /// keys; a Region that stops early sets
-    /// [`CoprocessorResponse::resume_key`] to the first key it did not
-    /// process.
+    /// [`CoprocessorOptions`] bound the work:
     ///
-    /// `max_regions`, when not zero, sends the request only to the first
-    /// `max_regions` Regions of the range (by the Region cache). If the range
-    /// goes on past them, the last response's `resume_key` is the end of the
-    /// part covered (unless that Region already stopped earlier), so callers
-    /// that need only a few results, such as a limit, can continue Region
-    /// batch by Region batch instead of contacting every Region at once.
+    /// - `paging_size`, when not zero, asks each Region to stop after that
+    ///   many keys; a Region that stops early sets
+    ///   [`CoprocessorResponse::resume_key`] to the first key it did not
+    ///   process.
+    /// - `max_regions`, when not zero, sends the request only to the first
+    ///   `max_regions` Regions of the range (by the Region cache). If the
+    ///   range goes on past them, the last response's `resume_key` is the end
+    ///   of the part covered (unless that Region already stopped earlier), so
+    ///   callers that need only a few results, such as a limit, can continue
+    ///   Region batch by Region batch instead of contacting every Region at
+    ///   once.
+    /// - `concurrency`, when not zero, is the most Regions running the request
+    ///   at once (default 16), so one large request cannot occupy every TiKV
+    ///   at the same time.
     pub async fn coprocessor(
         &mut self,
         tp: i64,
         data: Vec<u8>,
         range: impl Into<BoundRange>,
-        paging_size: u64,
-        max_regions: usize,
+        options: CoprocessorOptions,
     ) -> Result<Vec<CoprocessorResponse>> {
+        let CoprocessorOptions {
+            paging_size,
+            max_regions,
+            concurrency,
+        } = options;
         debug!("invoking transactional coprocessor request");
         self.check_allow_operation().await?;
         let timestamp = self.timestamp.clone();
@@ -553,6 +563,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 keyspace,
             )
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
+            .concurrency(concurrency)
             .merge(Collect)
             .plan();
         let mut responses = plan.execute().await?;
@@ -2369,6 +2380,7 @@ mod tests {
     #[tokio::test]
     async fn test_coprocessor_splits_by_region_in_key_order() {
         use crate::proto::coprocessor;
+        use crate::transaction::CoprocessorOptions;
 
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             |req: &dyn Any| {
@@ -2402,7 +2414,15 @@ mod tests {
             Keyspace::Disable,
         );
         let resps = txn
-            .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7, 0)
+            .coprocessor(
+                201,
+                b"plan".to_vec(),
+                vec![5u8]..vec![251u8],
+                CoprocessorOptions {
+                    paging_size: 7,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         let got: Vec<_> = resps
@@ -2429,7 +2449,16 @@ mod tests {
             );
             async move {
                 let resps = txn
-                    .coprocessor(201, b"plan".to_vec(), vec![5u8]..vec![251u8], 7, n)
+                    .coprocessor(
+                        201,
+                        b"plan".to_vec(),
+                        vec![5u8]..vec![251u8],
+                        CoprocessorOptions {
+                            paging_size: 7,
+                            max_regions: n,
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .unwrap();
                 resps
@@ -2445,5 +2474,62 @@ mod tests {
         );
         assert_eq!(capped(3).await, got);
         assert_eq!(capped(9).await, got);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_coprocessor_bounds_regions_in_flight() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::proto::coprocessor;
+        use crate::transaction::CoprocessorOptions;
+
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<coprocessor::Request>()
+                    .expect("coprocessor request");
+                let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                let resp = coprocessor::Response {
+                    data: req.ranges[0].start.clone(),
+                    ..Default::default()
+                };
+                Ok(Box::new(resp) as Box<dyn Any>)
+            },
+        )));
+        for concurrency in [1, 2] {
+            MOST.store(0, Ordering::SeqCst);
+            let mut txn = Transaction::new(
+                Timestamp::from_version(42),
+                pd_client.clone(),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            let resps = txn
+                .coprocessor(
+                    201,
+                    b"plan".to_vec(),
+                    vec![5u8]..vec![251u8],
+                    CoprocessorOptions {
+                        concurrency,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            // Still one response per Region, in key order.
+            let got: Vec<_> = resps.into_iter().map(|r| r.data).collect();
+            assert_eq!(got, vec![vec![5], vec![10], vec![250, 250]]);
+            let most = MOST.load(Ordering::SeqCst);
+            assert!(
+                (1..=concurrency).contains(&most),
+                "{most} Regions in flight with concurrency {concurrency}"
+            );
+        }
     }
 }

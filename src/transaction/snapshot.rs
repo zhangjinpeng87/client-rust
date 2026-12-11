@@ -62,13 +62,10 @@ impl Snapshot {
         tp: i64,
         data: Vec<u8>,
         range: impl Into<BoundRange>,
-        paging_size: u64,
-        max_regions: usize,
+        options: crate::transaction::CoprocessorOptions,
     ) -> Result<Vec<crate::transaction::CoprocessorResponse>> {
         debug!("invoking coprocessor request on snapshot");
-        self.transaction
-            .coprocessor(tp, data, range, paging_size, max_regions)
-            .await
+        self.transaction.coprocessor(tp, data, range, options).await
     }
 
     /// Scan a range incrementally, buffering at most one batch of pairs in memory.

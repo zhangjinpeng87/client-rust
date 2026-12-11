@@ -12,6 +12,7 @@ pub use client::Client;
 pub use client::ProtoLockInfo;
 pub(crate) use lock::resolve_locks;
 pub(crate) use lock::HasLocks;
+pub use requests::CoprocessorOptions;
 pub use requests::CoprocessorResponse;
 pub use snapshot::Snapshot;
 pub use sync_client::SyncTransactionClient;
