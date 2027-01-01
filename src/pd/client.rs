@@ -14,6 +14,7 @@ use crate::kv::codec;
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
 use crate::pd::RetryClient;
+use crate::pd::ServiceSafePoint;
 use crate::proto::keyspacepb;
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
@@ -66,6 +67,15 @@ pub trait PdClient: Send + Sync + 'static {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool>;
+
+    async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64>;
+
+    async fn update_service_gc_safe_point(
+        self: Arc<Self>,
+        service_id: &str,
+        ttl: i64,
+        safepoint: u64,
+    ) -> Result<ServiceSafePoint>;
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 
@@ -263,6 +273,22 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
         self.pd.clone().update_safepoint(safepoint).await
+    }
+
+    async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64> {
+        self.pd.clone().get_gc_safe_point().await
+    }
+
+    async fn update_service_gc_safe_point(
+        self: Arc<Self>,
+        service_id: &str,
+        ttl: i64,
+        safepoint: u64,
+    ) -> Result<ServiceSafePoint> {
+        self.pd
+            .clone()
+            .update_service_gc_safe_point(service_id, ttl, safepoint)
+            .await
     }
 
     async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()> {

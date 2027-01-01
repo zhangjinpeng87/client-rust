@@ -1,14 +1,17 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::debug;
 use log::info;
 
 use crate::backoff::{DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
 use crate::config::Config;
+use crate::pd::ttl_seconds;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
+use crate::pd::ServiceSafePoint;
 use crate::proto::pdpb::Timestamp;
 use crate::request::plan::CleanupLocksResult;
 use crate::request::EncodeKeyspace;
@@ -265,6 +268,11 @@ impl Client {
     ///
     /// This is a simplified version of [GC in TiDB](https://docs.pingcap.com/tidb/stable/garbage-collection-overview).
     /// We skip the second step "delete ranges" which is an optimization for TiDB.
+    ///
+    /// The safe points of other services are not looked at: a caller that shares the cluster with
+    /// them registers its own with [`update_service_safe_point`](Client::update_service_safe_point)
+    /// and runs the steps one by one with [`cleanup_locks`](Client::cleanup_locks) and
+    /// [`update_gc_safe_point`](Client::update_gc_safe_point).
     pub async fn gc(&self, safepoint: Timestamp) -> Result<bool> {
         debug!("invoking transactional gc request");
 
@@ -273,9 +281,17 @@ impl Client {
             ..Default::default()
         };
         self.cleanup_locks(.., &safepoint, options).await?;
+        self.update_gc_safe_point(safepoint).await
+    }
 
-        // update safepoint to PD
-        let res: bool = self
+    /// Sets the safe point that the whole TiKV cluster collects garbage up to, in all keyspaces.
+    ///
+    /// Returns whether PD took it. PD keeps the one that it has if that is newer.
+    ///
+    /// The caller guarantees what [`gc`](Client::gc) asks for, and that all locks up to `safepoint`
+    /// are resolved.
+    pub async fn update_gc_safe_point(&self, safepoint: Timestamp) -> Result<bool> {
+        let res = self
             .pd
             .clone()
             .update_safepoint(safepoint.version())
@@ -287,6 +303,32 @@ impl Client {
             );
         }
         Ok(res)
+    }
+
+    /// The safe point that the TiKV cluster collects garbage up to (0 if it never did).
+    pub async fn gc_safe_point(&self) -> Result<Timestamp> {
+        let safepoint = self.pd.clone().get_gc_safe_point().await?;
+        Ok(Timestamp::from_version(safepoint))
+    }
+
+    /// Asks that the GC safe point of the cluster does not pass `safepoint` for the time `ttl`, on
+    /// behalf of the service `service_id`.
+    ///
+    /// A second call with the same `service_id` replaces the entry. [`Duration::ZERO`] removes it,
+    /// and with [`Duration::MAX`] it stays until it is removed.
+    ///
+    /// Returns the service with the lowest safe point of all. The request was refused if that is
+    /// above `safepoint`: the versions may be gone already.
+    pub async fn update_service_safe_point(
+        &self,
+        service_id: &str,
+        ttl: Duration,
+        safepoint: Timestamp,
+    ) -> Result<ServiceSafePoint> {
+        self.pd
+            .clone()
+            .update_service_gc_safe_point(service_id, ttl_seconds(ttl), safepoint.version())
+            .await
     }
 
     pub async fn cleanup_locks(

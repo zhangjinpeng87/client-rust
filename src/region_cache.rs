@@ -360,6 +360,19 @@ mod test {
             todo!()
         }
 
+        async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64> {
+            todo!()
+        }
+
+        async fn update_service_gc_safe_point(
+            self: Arc<Self>,
+            _service_id: &str,
+            _ttl: i64,
+            _safepoint: u64,
+        ) -> Result<crate::pd::ServiceSafePoint> {
+            todo!()
+        }
+
         async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
             unimplemented!()
         }

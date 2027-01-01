@@ -13,6 +13,7 @@ use tokio::time::sleep;
 
 use crate::pd::Cluster;
 use crate::pd::Connection;
+use crate::pd::ServiceSafePoint;
 use crate::proto::keyspacepb;
 use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
@@ -46,6 +47,15 @@ pub trait RetryClientTrait {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp>;
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool>;
+
+    async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64>;
+
+    async fn update_service_gc_safe_point(
+        self: Arc<Self>,
+        service_id: &str,
+        ttl: i64,
+        safepoint: u64,
+    ) -> Result<ServiceSafePoint>;
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
@@ -198,6 +208,29 @@ impl RetryClientTrait for RetryClient<Cluster> {
                 .update_safepoint(safepoint, self.timeout)
                 .await
                 .map(|resp| resp.new_safe_point == safepoint)
+        })
+    }
+
+    async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64> {
+        retry_mut!(self, "get_gc_safe_point", |cluster| async {
+            cluster
+                .get_gc_safe_point(self.timeout)
+                .await
+                .map(|resp| resp.safe_point)
+        })
+    }
+
+    async fn update_service_gc_safe_point(
+        self: Arc<Self>,
+        service_id: &str,
+        ttl: i64,
+        safepoint: u64,
+    ) -> Result<ServiceSafePoint> {
+        retry_mut!(self, "update_service_gc_safe_point", |cluster| async {
+            cluster
+                .update_service_gc_safe_point(service_id, ttl, safepoint, self.timeout)
+                .await
+                .map(ServiceSafePoint::from)
         })
     }
 

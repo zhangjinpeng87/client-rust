@@ -20,6 +20,7 @@ use rand::Rng;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::iter;
+use std::time::Duration;
 use tikv_client::backoff::DEFAULT_REGION_BACKOFF;
 use tikv_client::transaction::HeartbeatOption;
 use tikv_client::transaction::Mutation;
@@ -29,6 +30,8 @@ use tikv_client::Key;
 use tikv_client::KvPair;
 use tikv_client::RawClient;
 use tikv_client::Result;
+use tikv_client::Timestamp;
+use tikv_client::TimestampExt;
 use tikv_client::TransactionClient;
 use tikv_client::TransactionOptions;
 use tikv_client::Value;
@@ -1617,6 +1620,63 @@ async fn verify_mutate(is_pessimistic: bool) -> Result<()> {
         res.get(&Key::from("k2".to_owned())),
         Some(Value::from("v2".to_owned())).as_ref()
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn txn_service_safe_points_hold_the_gc_safe_point_back() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let gc_worker = "gc_worker";
+    let held = client.current_timestamp().await?;
+    let wanted = client.current_timestamp().await?;
+
+    // PD has an entry for the GC worker from the start, which never expires.
+    let min = client
+        .update_service_safe_point("backup", Duration::from_secs(600), held.clone())
+        .await?;
+    assert_eq!(min.service_id, gc_worker);
+    assert!(min.safe_point < held.version());
+
+    // The worker asks for more than the backup allows.
+    let min = client
+        .update_service_safe_point(gc_worker, Duration::MAX, wanted.clone())
+        .await?;
+    assert_eq!(min.service_id, "backup");
+    assert_eq!(min.safe_point, held.version());
+    assert!((1..=600).contains(&min.ttl), "{min:?}");
+
+    assert!(client.update_gc_safe_point(held.clone()).await?);
+    assert_eq!(client.gc_safe_point().await?, held);
+    assert!(
+        !client
+            .update_gc_safe_point(Timestamp::from_version(held.version() - 1))
+            .await?
+    );
+    assert_eq!(client.gc_safe_point().await?, held);
+
+    // A safe point below the lowest one comes too late, and is refused.
+    for _ in 0..2 {
+        let min = client
+            .update_service_safe_point(
+                "late",
+                Duration::from_secs(600),
+                Timestamp::from_version(held.version() - 1),
+            )
+            .await?;
+        assert_eq!(min.service_id, "backup");
+        assert_eq!(min.safe_point, held.version());
+    }
+
+    // Once the backup ends, only the worker is left.
+    let min = client
+        .update_service_safe_point("backup", Duration::ZERO, held)
+        .await?;
+    assert_eq!(min.service_id, gc_worker);
+    assert_eq!(min.safe_point, wanted.version());
     Ok(())
 }
 

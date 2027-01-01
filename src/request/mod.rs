@@ -312,6 +312,19 @@ mod test {
                 unimplemented!()
             }
 
+            async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64> {
+                unimplemented!()
+            }
+
+            async fn update_service_gc_safe_point(
+                self: Arc<Self>,
+                _service_id: &str,
+                _ttl: i64,
+                _safepoint: u64,
+            ) -> Result<crate::pd::ServiceSafePoint> {
+                unimplemented!()
+            }
+
             async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
                 unimplemented!()
             }
@@ -592,6 +605,19 @@ mod test {
             }
 
             async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+                unimplemented!()
+            }
+
+            async fn get_gc_safe_point(self: Arc<Self>) -> Result<u64> {
+                unimplemented!()
+            }
+
+            async fn update_service_gc_safe_point(
+                self: Arc<Self>,
+                _service_id: &str,
+                _ttl: i64,
+                _safepoint: u64,
+            ) -> Result<crate::pd::ServiceSafePoint> {
                 unimplemented!()
             }
 

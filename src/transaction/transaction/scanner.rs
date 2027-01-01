@@ -641,6 +641,19 @@ mod tests {
             Ok(true)
         }
 
+        async fn get_gc_safe_point(self: Arc<Self>) -> crate::Result<u64> {
+            unimplemented!()
+        }
+
+        async fn update_service_gc_safe_point(
+            self: Arc<Self>,
+            _service_id: &str,
+            _ttl: i64,
+            _safepoint: u64,
+        ) -> crate::Result<crate::pd::ServiceSafePoint> {
+            unimplemented!()
+        }
+
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
             unreachable!("scanner tests do not load keyspaces")
         }

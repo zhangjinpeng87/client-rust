@@ -1,4 +1,5 @@
 use crate::{
+    pd::ServiceSafePoint,
     request::plan::CleanupLocksResult,
     transaction::{
         client::Client, sync_snapshot::SyncSnapshot, sync_transaction::SyncTransaction,
@@ -7,6 +8,7 @@ use crate::{
     BoundRange, Config, Error, Result, Timestamp, TransactionOptions,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Detects whether a Tokio async runtime is already running on the current thread.
 ///
@@ -137,6 +139,36 @@ impl SyncTransactionClient {
     /// This is a synchronous version of [`TransactionClient::gc`](crate::TransactionClient::gc).
     pub fn gc(&self, safepoint: Timestamp) -> Result<bool> {
         safe_block_on(&self.runtime, self.client.gc(safepoint))
+    }
+
+    /// Set the safe point that the whole TiKV cluster collects garbage up to.
+    ///
+    /// This is a synchronous version of [`TransactionClient::update_gc_safe_point`](crate::TransactionClient::update_gc_safe_point).
+    pub fn update_gc_safe_point(&self, safepoint: Timestamp) -> Result<bool> {
+        safe_block_on(&self.runtime, self.client.update_gc_safe_point(safepoint))
+    }
+
+    /// The safe point that the TiKV cluster collects garbage up to.
+    ///
+    /// This is a synchronous version of [`TransactionClient::gc_safe_point`](crate::TransactionClient::gc_safe_point).
+    pub fn gc_safe_point(&self) -> Result<Timestamp> {
+        safe_block_on(&self.runtime, self.client.gc_safe_point())
+    }
+
+    /// Ask that the GC safe point of the cluster does not pass `safepoint` for the time `ttl`.
+    ///
+    /// This is a synchronous version of [`TransactionClient::update_service_safe_point`](crate::TransactionClient::update_service_safe_point).
+    pub fn update_service_safe_point(
+        &self,
+        service_id: &str,
+        ttl: Duration,
+        safepoint: Timestamp,
+    ) -> Result<ServiceSafePoint> {
+        safe_block_on(
+            &self.runtime,
+            self.client
+                .update_service_safe_point(service_id, ttl, safepoint),
+        )
     }
 
     /// Clean up all locks in the specified range.
