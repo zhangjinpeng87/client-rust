@@ -74,7 +74,7 @@ pub fn region_stream_for_range<PdC: PdClient>(
 }
 
 /// The range used for request should be the intersection of `region_range` and `range`.
-fn range_intersection(region_range: (Key, Key), range: (Key, Key)) -> (Key, Key) {
+pub(crate) fn range_intersection(region_range: (Key, Key), range: (Key, Key)) -> (Key, Key) {
     let (lower, upper) = region_range;
     let up = if upper.is_empty() {
         range.1

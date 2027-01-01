@@ -1588,6 +1588,27 @@ impl<P: Plan + Shardable> Clone for PreserveShard<P> {
     }
 }
 
+/// Sends a range request to one region: the one where the range begins, or in reverse where it
+/// ends. The shard, which [`PreserveShard`] returns, tells what part of the range that is.
+///
+/// A retry locates the region again, so that a split never turns the request into several.
+#[derive(Clone)]
+pub struct FirstRegion<P> {
+    pub inner: P,
+    /// An empty end means no end, which a request in reverse can't have.
+    pub range: (Vec<u8>, Vec<u8>),
+    pub reverse: bool,
+}
+
+#[async_trait]
+impl<P: Plan> Plan for FirstRegion<P> {
+    type Result = P::Result;
+
+    async fn execute(&self) -> Result<Self::Result> {
+        self.inner.execute().await
+    }
+}
+
 #[async_trait]
 impl<P> Plan for PreserveShard<P>
 where

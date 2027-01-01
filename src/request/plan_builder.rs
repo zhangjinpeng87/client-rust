@@ -3,6 +3,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use super::plan::FirstRegion;
 use super::plan::PreserveShard;
 use super::Keyspace;
 use crate::backoff::Backoff;
@@ -285,6 +286,26 @@ where
                 inner: self.plan,
                 pd_client: self.pd_client,
                 backoff,
+            },
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<PdC: PdClient, P: Plan + Shardable<Shard = (Vec<u8>, Vec<u8>)>> PlanBuilder<PdC, P, NoTarget> {
+    /// Send the request only to the region where its range begins, or in reverse where it ends;
+    /// see [`FirstRegion`].
+    pub fn first_region(
+        self,
+        range: (Vec<u8>, Vec<u8>),
+        reverse: bool,
+    ) -> PlanBuilder<PdC, FirstRegion<P>, NoTarget> {
+        PlanBuilder {
+            pd_client: self.pd_client,
+            plan: FirstRegion {
+                inner: self.plan,
+                range,
+                reverse,
             },
             phantom: PhantomData,
         }
