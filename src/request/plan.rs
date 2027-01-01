@@ -188,6 +188,10 @@ pub struct RetryableMultiRegion<P: Plan, PdC: PdClient> {
     /// it can only resolve the uncertainty — and client-go's transport likewise
     /// retries RPC errors there (region_request.go, onSendFail).
     pub terminal_on_dispatch_error: bool,
+
+    /// The most Region requests in flight at once; `0` means the default,
+    /// [`MULTI_REGION_CONCURRENCY`].
+    pub concurrency: usize,
 }
 
 struct CandidateResponse<R> {
@@ -1041,6 +1045,7 @@ impl<P: Plan, PdC: PdClient> Clone for RetryableMultiRegion<P, PdC> {
             preserve_region_results: self.preserve_region_results,
             terminal_on_undetermined: self.terminal_on_undetermined,
             terminal_on_dispatch_error: self.terminal_on_dispatch_error,
+            concurrency: self.concurrency,
         }
     }
 }
@@ -1056,7 +1061,11 @@ where
         // Limit the maximum concurrency of multi-region request. If there are
         // too many concurrent requests, TiKV is more likely to return a "TiKV
         // is busy" error
-        let concurrency_permits = Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY));
+        let concurrency = match self.concurrency {
+            0 => MULTI_REGION_CONCURRENCY,
+            n => n,
+        };
+        let concurrency_permits = Arc::new(Semaphore::new(concurrency));
         let context = RetryContext {
             pd_client: self.pd_client.clone(),
             permits: concurrency_permits,
@@ -1761,6 +1770,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: false,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         };
         assert!(plan.execute().await.is_err())
     }
@@ -1840,6 +1850,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: true,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         };
         let err = plan.execute().await.unwrap_err();
         assert!(
@@ -1870,6 +1881,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: false,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         };
         let err = plan.execute().await.unwrap_err();
         assert!(
@@ -1942,6 +1954,7 @@ mod test {
             // not be treated as an unknown outcome.
             terminal_on_undetermined: true,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         }
     }
 
@@ -2025,6 +2038,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: true,
             terminal_on_dispatch_error: true,
+            concurrency: 0,
         };
         let err = plan.execute().await.unwrap_err();
         assert!(
@@ -2055,6 +2069,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: true,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         };
         let err = plan.execute().await.unwrap_err();
         assert!(
@@ -2155,6 +2170,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: true,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         };
         let err = plan.execute().await.unwrap_err();
         assert!(
@@ -2215,6 +2231,7 @@ mod test {
             preserve_region_results: false,
             terminal_on_undetermined: false,
             terminal_on_dispatch_error: false,
+            concurrency: 0,
         }
     }
 
