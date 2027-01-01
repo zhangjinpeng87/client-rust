@@ -42,6 +42,14 @@ impl RegionWithLeader {
         key >= start_key.as_slice() && (key < end_key.as_slice() || end_key.is_empty())
     }
 
+    /// Whether the keys right before `key` are in the region, which may end with `key`.
+    pub fn contains_before(&self, key: &Key) -> bool {
+        let key: &[u8] = key.into();
+        let start_key = &self.region.start_key;
+        let end_key = &self.region.end_key;
+        key > start_key.as_slice() && (key <= end_key.as_slice() || end_key.is_empty())
+    }
+
     pub fn start_key(&self) -> Key {
         self.region.start_key.to_vec().into()
     }
@@ -76,5 +84,37 @@ impl RegionWithLeader {
                 region: self.ver_id(),
             })
             .map(|s| s.store_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_region_has_the_keys_before_its_end_but_none_before_its_start() {
+        let region = |start: &[u8], end: &[u8]| {
+            let region = metapb::Region {
+                start_key: start.to_vec(),
+                end_key: end.to_vec(),
+                ..Default::default()
+            };
+            RegionWithLeader::new(region, None)
+        };
+        let (first, middle, last) = (region(b"", b"d"), region(b"d", b"g"), region(b"g", b""));
+        for (key, in_first, in_middle, in_last) in [
+            ("a", true, false, false),
+            ("d", true, false, false),
+            ("d\0", false, true, false),
+            ("g", false, true, false),
+            ("h", false, false, true),
+        ] {
+            let key = Key::from(key.to_owned());
+            assert_eq!(first.contains_before(&key), in_first, "{key:?}");
+            assert_eq!(middle.contains_before(&key), in_middle, "{key:?}");
+            assert_eq!(last.contains_before(&key), in_last, "{key:?}");
+        }
+        // Nothing comes before the empty key.
+        assert!(!first.contains_before(&Key::EMPTY));
     }
 }

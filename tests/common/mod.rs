@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-mod ctl;
+pub mod ctl;
 
 use log::info;
 use log::warn;

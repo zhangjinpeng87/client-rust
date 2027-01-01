@@ -20,6 +20,8 @@ pub use transaction::CheckLevel;
 #[doc(hidden)]
 pub use transaction::HeartbeatOption;
 pub use transaction::Mutation;
+pub use transaction::ScanPage;
+pub use transaction::ScanPageOptions;
 pub use transaction::Scanner;
 pub use transaction::Transaction;
 pub use transaction::TransactionOptions;

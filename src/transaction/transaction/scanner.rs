@@ -1,6 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::cmp::Ordering;
+use std::ops::Bound;
 use std::sync::atomic;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
@@ -87,6 +88,40 @@ impl<PdC: PdClient> Transaction<PdC> {
         scanner.initialize().await?;
         Ok(scanner)
     }
+
+    /// See [`Snapshot::scan_page`](crate::Snapshot::scan_page). The transaction's own writes are
+    /// not among the pairs, so only a snapshot, which has none, offers this.
+    pub(crate) async fn scan_page(
+        &mut self,
+        range: impl Into<BoundRange>,
+        options: ScanPageOptions,
+    ) -> Result<ScanPage> {
+        debug!("scanning a page of one region");
+        self.check_allow_operation().await?;
+        let (start, end) = range.into().into_keys();
+        RegionReader::new(self).page(start, end, options).await
+    }
+}
+
+/// What [`Snapshot::scan_page`](crate::Snapshot::scan_page) reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanPageOptions {
+    /// The most pairs to return.
+    pub limit: u32,
+    /// Leave the values empty. TiKV does not send them.
+    pub key_only: bool,
+    /// From the end of the range to its start.
+    pub reverse: bool,
+}
+
+/// A page of a scan, read by [`Snapshot::scan_page`](crate::Snapshot::scan_page).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanPage {
+    /// The pairs, in the order of the scan. There may be none though the scan goes on, where a
+    /// region is empty.
+    pub pairs: Vec<KvPair>,
+    /// What is left of the range, if anything.
+    pub rest: Option<BoundRange>,
 }
 
 /// A paginated transactional range scanner. Its TiKV side is the equivalent
@@ -127,16 +162,21 @@ struct MutationCursor<'a> {
 /// at most one remote pair. The public `Scanner` only needs to compare and
 /// consume that current pair.
 struct RemoteScanner<PdC: PdClient> {
-    status: Arc<AtomicU8>,
-    pd_client: Arc<PdC>,
-    keyspace: Keyspace,
-    timestamp: Timestamp,
-    retry_options: RetryOptions,
+    reader: RegionReader<PdC>,
     end: Option<Key>,
     next_start: Key,
     cache: std::vec::IntoIter<KvPair>,
     current: Option<KvPair>,
     eof: bool,
+}
+
+/// Reads pages of a range, each of them from one region.
+struct RegionReader<PdC: PdClient> {
+    status: Arc<AtomicU8>,
+    pd_client: Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: Timestamp,
+    retry_options: RetryOptions,
 }
 
 impl<'a, PdC: PdClient> Scanner<'a, PdC> {
@@ -260,11 +300,7 @@ impl<'a> MutationCursor<'a> {
 impl<PdC: PdClient> RemoteScanner<PdC> {
     fn new(txn: &Transaction<PdC>, start: Key, end: Option<Key>, range_empty: bool) -> Self {
         RemoteScanner {
-            status: txn.status.clone(),
-            pd_client: txn.rpc.clone(),
-            keyspace: txn.keyspace,
-            timestamp: txn.timestamp.clone(),
-            retry_options: txn.options.retry_options.clone(),
+            reader: RegionReader::new(txn),
             end,
             next_start: start,
             cache: Vec::new().into_iter(),
@@ -303,59 +339,116 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
 
     /// Fetch the next TiKV page, scanning exactly one currently located region.
     ///
-    /// The request is clamped to the first region overlapping the remaining
-    /// range and its RPC limit is always `SCANNER_BATCH_SIZE`. A region error
-    /// causes the current start key to be located again, so a split never turns
-    /// one page into a multi-region fan-out.
+    /// The page's RPC limit is always `SCANNER_BATCH_SIZE`, see
+    /// [`RegionReader::page`] for how pages follow each other.
+    async fn fetch_remote_page(&mut self) -> Result<Vec<KvPair>> {
+        let options = ScanPageOptions {
+            limit: SCANNER_BATCH_SIZE,
+            ..Default::default()
+        };
+        let (start, end) = (self.next_start.clone(), self.end.clone());
+        let page = self.reader.page(start, end, options).await?;
+        match page.rest {
+            Some(rest) => self.next_start = rest.into_keys().0,
+            None => self.eof = true,
+        }
+        Ok(page.pairs)
+    }
+}
+
+impl<PdC: PdClient> RegionReader<PdC> {
+    fn new(txn: &Transaction<PdC>) -> Self {
+        RegionReader {
+            status: txn.status.clone(),
+            pd_client: txn.rpc.clone(),
+            keyspace: txn.keyspace,
+            timestamp: txn.timestamp.clone(),
+            retry_options: txn.options.retry_options.clone(),
+        }
+    }
+
+    /// Read a page of the range from `start` to `end`, scanning exactly one currently located
+    /// region.
     ///
-    /// The page state machine follows client-go's `Scanner.getData`
+    /// The request is clamped to the first region overlapping the range, or in reverse the last
+    /// one. A region error causes the key at that side of the range to be located again, so a
+    /// split never turns one page into a multi-region fan-out.
+    ///
+    /// What is left of the range follows client-go's `Scanner.getData`
     /// (txnkv/txnsnapshot/scan.go): a full page means more data may remain in
     /// this region span; resume after the last returned key with `next_key()`
-    /// (the key+'\x00' successor trick client-go's `NextKey` uses). When that
-    /// lands exactly on the range end the scan is done; otherwise, if the
-    /// span holds an exact multiple of the batch size, the next page can come
-    /// back empty, same as client-go discovering EOF on its next getData. A
-    /// short page means the TiKV span has been fully emitted: if it was the
-    /// last region in the range the remote stream is done, otherwise the next
-    /// page starts at the region's end key.
-    async fn fetch_remote_page(&mut self) -> Result<Vec<KvPair>> {
+    /// (the key+'\x00' successor trick client-go's `NextKey` uses), or in
+    /// reverse before that key. When that lands exactly on the range end the
+    /// scan is done; otherwise, if the span holds an exact multiple of the
+    /// limit, the next page can come back empty, same as client-go discovering
+    /// EOF on its next getData. A short page means the TiKV span has been fully
+    /// emitted: if it was the last region in the range the scan is done,
+    /// otherwise the next page starts where the region ends.
+    async fn page(
+        &self,
+        start: Key,
+        end: Option<Key>,
+        options: ScanPageOptions,
+    ) -> Result<ScanPage> {
         self.check_allow_operation()?;
+        let ScanPageOptions {
+            limit,
+            key_only,
+            reverse,
+        } = options;
         let keyspace = self.keyspace;
+        let range: BoundRange = (start.clone(), end.clone()).into();
+        let (enc_start, enc_end) = range.encode_keyspace(keyspace, KeyMode::Txn).into_keys();
+        // An empty end key is unbounded.
+        let enc_end = enc_end.unwrap_or_default();
+        let empty = !enc_end.is_empty() && enc_start >= enc_end;
+        if empty || limit == 0 {
+            return Ok(ScanPage {
+                pairs: Vec::new(),
+                rest: (!empty).then(|| (start, end).into()),
+            });
+        }
+        if reverse && enc_end.is_empty() {
+            return Err(Error::StringError(
+                "a page in reverse needs a range with an end key".to_owned(),
+            ));
+        }
         let mut region_backoff = self.retry_options.region_backoff.clone();
 
         loop {
-            let range: BoundRange = (self.next_start.clone(), self.end.clone()).into();
-            let (enc_start, enc_end) = range.encode_keyspace(keyspace, KeyMode::Txn).into_keys();
-            let enc_start: Vec<u8> = enc_start.into();
-            let enc_end: Vec<u8> = enc_end.map(Into::into).unwrap_or_default();
-
-            // Locate only the region holding the current start key; paginating
-            // region-sequentially never needs the rest of the range. On every
-            // retry this is rebuilt from `next_start`, so a split can only
-            // select the first child. A start key with no region is an error
-            // rather than EOF.
-            let region = self
-                .pd_client
-                .region_for_key(&Key::from(enc_start.clone()))
-                .await?;
+            // Locate only the region at the side of the range where the scan
+            // goes on; paginating region-sequentially never needs the others.
+            // After a split, a retry can only select the child at that side. A
+            // key with no region is an error rather than EOF.
+            let region = if reverse {
+                self.pd_client.region_for_end_key(&enc_end).await?
+            } else {
+                self.pd_client.region_for_key(&enc_start).await?
+            };
 
             // Clamp the request to the intersection of the region and the
-            // remaining range. The start key already lies inside the region,
-            // so only the end needs clamping; an empty end key is unbounded.
-            let region_end: Vec<u8> = region.end_key().into();
-            let (span, span_end) =
-                if region_end.is_empty() || (!enc_end.is_empty() && region_end > enc_end) {
-                    // The region covers the rest of the range.
-                    let span: BoundRange = if enc_end.is_empty() {
-                        BoundRange::range_from(enc_start.clone().into())
-                    } else {
-                        (enc_start.clone(), enc_end.clone()).into()
-                    };
-                    (span, enc_end.clone())
-                } else {
-                    let span: BoundRange = (enc_start.clone(), region_end.clone()).into();
-                    (span, region_end)
-                };
+            // range. The region has the keys at this side of the range, so only
+            // the other side needs clamping: the next region's keys begin, or
+            // in reverse end, at `boundary`, if the range goes on there.
+            let boundary = if reverse {
+                Some(region.start_key()).filter(|region_start| *region_start > enc_start)
+            } else {
+                Some(region.end_key()).filter(|region_end| {
+                    !region_end.is_empty() && (enc_end.is_empty() || *region_end < enc_end)
+                })
+            };
+            let (span_start, span_end) = match &boundary {
+                Some(boundary) if reverse => (boundary, &enc_end),
+                Some(boundary) => (&enc_start, boundary),
+                None => (&enc_start, &enc_end),
+            };
+            let span = BoundRange::new(
+                Bound::Included(span_start.clone()),
+                match span_end.is_empty() {
+                    true => Bound::Unbounded,
+                    false => Bound::Excluded(span_end.clone()),
+                },
+            );
 
             let region_store = match self
                 .pd_client
@@ -371,13 +464,7 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
                 }
             };
 
-            let request = new_scan_request(
-                span,
-                self.timestamp.clone(),
-                SCANNER_BATCH_SIZE,
-                false,
-                false,
-            );
+            let request = new_scan_request(span, self.timestamp.clone(), limit, key_only, reverse);
             let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
                 .single_region_with_store(region_store.clone())
                 .await
@@ -422,27 +509,31 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
             }
 
             let page: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
-            if page.len() as u32 == SCANNER_BATCH_SIZE {
-                let last = page.last().expect("a full page is never empty");
-                let next_start = last.key().clone().truncate_keyspace(keyspace).next_key();
-                // A full page can land exactly on the range end; stop there
-                // instead of issuing an empty-range RPC for the next page.
-                if self
-                    .end
-                    .as_ref()
-                    .is_some_and(|end| !end.is_empty() && next_start >= *end)
-                {
-                    self.eof = true;
-                }
-                self.next_start = next_start;
-            } else if span_end.is_empty()
-                || (!enc_end.is_empty() && span_end.as_slice() >= enc_end.as_slice())
-            {
-                self.eof = true;
+            let pairs = page.truncate_keyspace(keyspace);
+            // Where the next page goes on: its first key, or in reverse its end.
+            let next = if pairs.len() as u32 >= limit {
+                let last = pairs.last().expect("a full page is never empty");
+                let last = last.key().clone();
+                Some(if reverse { last } else { last.next_key() })
             } else {
-                self.next_start = Key::from(span_end).truncate_keyspace(keyspace);
-            }
-            return Ok(page.truncate_keyspace(keyspace));
+                boundary.map(|boundary| boundary.truncate_keyspace(keyspace))
+            };
+            // A full page can land exactly on the end of the range; stop there
+            // instead of issuing an empty-range RPC for the next page.
+            let ended = |next: &Key| match &end {
+                _ if reverse => *next <= start,
+                Some(end) => !end.is_empty() && next >= end,
+                None => false,
+            };
+            let rest = next.filter(|next| !ended(next)).map(|next| {
+                let rest = if reverse {
+                    (start, Some(next))
+                } else {
+                    (next, end.clone())
+                };
+                rest.into()
+            });
+            return Ok(ScanPage { pairs, rest });
         }
     }
 
@@ -488,6 +579,10 @@ fn invalid_scanner_error() -> Error {
 /// Batch size used internally by `scanner` to paginate through a range.
 /// Matches client-go's `DefaultScanBatchSize` (txnkv/txnsnapshot/snapshot.go).
 const SCANNER_BATCH_SIZE: u32 = 256;
+
+#[cfg(test)]
+#[path = "scan_page_tests.rs"]
+mod scan_page_tests;
 
 #[cfg(test)]
 mod tests {
@@ -618,6 +713,10 @@ mod tests {
             } else {
                 Ok(Self::right_region())
             }
+        }
+
+        async fn region_for_end_key(&self, _key: &Key) -> crate::Result<RegionWithLeader> {
+            unreachable!("the scanner does not read in reverse")
         }
 
         async fn region_for_id(&self, id: RegionId) -> crate::Result<RegionWithLeader> {

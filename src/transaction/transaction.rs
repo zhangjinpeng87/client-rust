@@ -41,6 +41,8 @@ use crate::Result;
 use crate::Value;
 
 mod scanner;
+pub use scanner::ScanPage;
+pub use scanner::ScanPageOptions;
 pub use scanner::Scanner;
 
 /// An undo-able set of actions on the dataset.

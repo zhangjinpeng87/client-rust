@@ -30,6 +30,7 @@ use tikv_client::Key;
 use tikv_client::KvPair;
 use tikv_client::RawClient;
 use tikv_client::Result;
+use tikv_client::ScanPageOptions;
 use tikv_client::Timestamp;
 use tikv_client::TimestampExt;
 use tikv_client::TransactionClient;
@@ -1359,6 +1360,59 @@ async fn txn_scan() -> Result<()> {
     t2.key_exists(k1).await?;
     t2.commit().await?;
 
+    Ok(())
+}
+
+/// Pages read from one region each add up to the range, also while regions split, which the
+/// client does not know of.
+#[tokio::test]
+#[serial]
+async fn txn_scan_page() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let key = |i: u32| format!("page/{i:04}").into_bytes();
+    // As the default keyspace, whose ID is 0, has them in TiKV.
+    let in_tikv = |i: u32| Key::from([b"x\0\0\0".to_vec(), key(i)].concat());
+    let mut txn = client.begin_optimistic().await?;
+    for i in 0..1000 {
+        txn.put(key(i), i.to_be_bytes().to_vec()).await?;
+    }
+    txn.commit().await?;
+
+    // Two regions in a row without a pair, and one with few of them.
+    ctl::split_regions([0, 300, 310, 1000, 2000].map(in_tikv)).await?;
+    for split_later in [None, Some(500)] {
+        for reverse in [false, true] {
+            for (start, end, limit) in [(0, 9999, 128), (299, 1000, 7), (305, 306, 1)] {
+                let mut snapshot = snapshot(&client, false).await?;
+                let options = ScanPageOptions {
+                    limit,
+                    reverse,
+                    key_only: false,
+                };
+                let (mut found, mut pages) = (Vec::new(), 0);
+                let mut rest = Some(BoundRange::from(key(start)..key(end)));
+                while let Some(range) = rest {
+                    let page = snapshot.scan_page(range, options).await?;
+                    assert!(page.pairs.len() <= limit as usize);
+                    found.extend(page.pairs);
+                    rest = page.rest;
+                    pages += 1;
+                    if let (1, Some(at)) = (pages, split_later) {
+                        ctl::split_regions([in_tikv(at + start + reverse as u32)]).await?;
+                    }
+                }
+                let pair = |i: u32| KvPair::new(key(i), i.to_be_bytes().to_vec());
+                let mut expected: Vec<KvPair> = (start..end.min(1000)).map(pair).collect();
+                if reverse {
+                    expected.reverse();
+                }
+                assert_eq!(found, expected, "{start} {end} {limit} {reverse}");
+            }
+        }
+    }
     Ok(())
 }
 

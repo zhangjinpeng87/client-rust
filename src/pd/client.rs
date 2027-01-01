@@ -61,6 +61,12 @@ pub trait PdClient: Send + Sync + 'static {
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader>;
 
+    /// The region that holds the keys right before `key`, which a region may end with. `key` must
+    /// not be empty.
+    ///
+    /// In transactional API, the key and returned region are both decoded (keys in raw format).
+    async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader>;
+
     /// In transactional API, the returned region is decoded (keys in raw format)
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader>;
 
@@ -249,6 +255,18 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         };
 
         let region = self.region_cache.get_region_by_key(&key).await?;
+        Self::decode_region(region, enable_codec)
+    }
+
+    async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        let enable_codec = self.enable_codec;
+        let key = if enable_codec {
+            key.to_encoded()
+        } else {
+            key.clone()
+        };
+
+        let region = self.region_cache.get_region_by_end_key(&key).await?;
         Self::decode_region(region, enable_codec)
     }
 

@@ -53,6 +53,17 @@ impl Cluster {
         req.send(&mut self.client, timeout).await
     }
 
+    /// The region before the one that contains `key`.
+    pub async fn get_prev_region(
+        &mut self,
+        key: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<pdpb::GetRegionResponse> {
+        let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
+        req.region_key = key;
+        PrevRegion(req).send(&mut self.client, timeout).await
+    }
+
     pub async fn get_region_by_id(
         &mut self,
         id: u64,
@@ -397,6 +408,20 @@ impl PdMessage for pdpb::GetRegionRequest {
 
     async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
         Ok(client.get_region(req).await?.into_inner())
+    }
+}
+
+/// The request of `GetPrevRegion`, which PD takes in the message of `GetRegion`.
+struct PrevRegion(pdpb::GetRegionRequest);
+
+#[async_trait]
+impl PdMessage for PrevRegion {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::GetRegionResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        let req = req.map(|PrevRegion(req)| req);
+        Ok(client.get_prev_region(req).await?.into_inner())
     }
 }
 

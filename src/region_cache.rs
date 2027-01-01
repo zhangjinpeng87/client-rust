@@ -23,6 +23,9 @@ use crate::Key;
 use crate::Result;
 
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
+/// How often to start over when regions change between the two requests that locate the region
+/// before a key.
+const MAX_RETRY_LOCATING_END_KEY: usize = 4;
 
 struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
@@ -92,6 +95,39 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
         drop(region_cache_guard);
         self.read_through_region_by_key(key.clone()).await
+    }
+
+    // Retrieve the cache entry of the region that holds the keys right before `key`. If there's no
+    // entry, query PD and update cache.
+    pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        {
+            let cache = self.region_cache.read().await;
+            let before = cache.key_to_ver_id.range::<Key, _>(..key).next_back();
+            if let Some((_, ver_id)) = before {
+                let region = cache.ver_id_to_region.get(ver_id).unwrap();
+                if region.contains_before(key) {
+                    return Ok(region.clone());
+                }
+            }
+        }
+
+        for _ in 0..MAX_RETRY_LOCATING_END_KEY {
+            let region = self.read_through_region_by_key(key.clone()).await?;
+            if region.contains_before(key) {
+                return Ok(region);
+            }
+            // `key` is where this region starts, so it is the one before. They may have been
+            // merged since.
+            let client = self.inner_client.clone();
+            let region = client.get_prev_region(key.clone().into()).await?;
+            if region.contains_before(key) {
+                self.add_region(region.clone()).await;
+                return Ok(region);
+            }
+        }
+        Err(Error::StringError(format!(
+            "the region before key {key:?} changed {MAX_RETRY_LOCATING_END_KEY} times while it was located"
+        )))
     }
 
     // Retrieve cache entry by RegionId. If there's no entry, query PD and update cache.
@@ -307,6 +343,14 @@ mod test {
     struct MockRetryClient {
         pub regions: Mutex<HashMap<RegionId, RegionWithLeader>>,
         pub get_region_count: AtomicU64,
+        /// What `regions` become after each request for the region of a key.
+        pub changes: Mutex<Vec<Vec<RegionWithLeader>>>,
+    }
+
+    impl MockRetryClient {
+        async fn set_regions(&self, regions: Vec<RegionWithLeader>) {
+            *self.regions.lock().await = regions.into_iter().map(|r| (r.id(), r)).collect();
+        }
     }
 
     #[async_trait]
@@ -316,14 +360,35 @@ mod test {
             key: Vec<u8>,
         ) -> Result<crate::region::RegionWithLeader> {
             self.get_region_count.fetch_add(1, SeqCst);
-            self.regions
+            let found = self
+                .regions
                 .lock()
                 .await
                 .iter()
                 .filter(|(_, r)| r.contains(&key.clone().into()))
                 .map(|(_, r)| r.clone())
                 .next()
-                .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
+                .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()));
+            if let Some(regions) = self.changes.lock().await.pop() {
+                self.set_regions(regions).await;
+            }
+            found
+        }
+
+        async fn get_prev_region(
+            self: Arc<Self>,
+            key: Vec<u8>,
+        ) -> Result<crate::region::RegionWithLeader> {
+            self.get_region_count.fetch_add(1, SeqCst);
+            let regions = self.regions.lock().await;
+            let containing = regions.values().find(|r| r.contains(&key.clone().into()));
+            let start = containing.map(|r| r.start_key());
+            regions
+                .values()
+                .filter(|r| Some(r.start_key()) < start)
+                .max_by_key(|r| r.start_key())
+                .cloned()
+                .ok_or_else(|| Error::StringError("MockRetryClient: no region before".to_owned()))
         }
 
         async fn get_region_by_id(
@@ -543,6 +608,74 @@ mod test {
         assert!(cache.get_region_by_key(&vec![25].into()).await.is_err());
         assert_eq!(cache.get_region_by_key(&vec![60].into()).await?, region4);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_region_before_a_key_is_cached_like_the_region_of_one() -> Result<()> {
+        let client = Arc::new(MockRetryClient::default());
+        let first = region(1, vec![], vec![10]);
+        let middle = region(2, vec![10], vec![20]);
+        let last = region(3, vec![20], vec![]);
+        client
+            .set_regions(vec![first.clone(), middle.clone(), last.clone()])
+            .await;
+        // The key, the region before it, and how many requests it takes to
+        // find out while nothing is cached: PD is asked for the region that the
+        // key is in, and for the one before if the key is where that starts.
+        for (key, expected, requests) in [
+            (vec![1], &first, 1),
+            (vec![10], &first, 2),
+            (vec![10, 0], &middle, 1),
+            (vec![15], &middle, 1),
+            (vec![20], &middle, 2),
+            (vec![20, 0], &last, 1),
+            (vec![255], &last, 1),
+        ] {
+            let cache = RegionCache::new(client.clone());
+            let key = Key::from(key);
+            for (time, requests) in [("first", requests), ("second", 0)] {
+                client.get_region_count.store(0, SeqCst);
+                let found = cache.get_region_by_end_key(&key).await?;
+                assert_eq!(&found, expected, "{key:?}, {time} time");
+                let asked = client.get_region_count.load(SeqCst);
+                assert_eq!(asked, requests, "{key:?}, {time} time");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn regions_may_merge_while_the_one_before_a_key_is_located() -> Result<()> {
+        let client = Arc::new(MockRetryClient::default());
+        let first = region(1, vec![0], vec![10]);
+        let (left, right) = (region(2, vec![10], vec![20]), region(3, vec![20], vec![30]));
+        let merged = region(4, vec![10], vec![30]);
+        // Region 3 begins with the key when PD is first asked. Then it is
+        // merged with the one before, so what comes before the key's region is
+        // now region 1, which ends too early.
+        client
+            .set_regions(vec![first.clone(), left.clone(), right.clone()])
+            .await;
+        let after = vec![first.clone(), merged.clone()];
+        client.changes.lock().await.push(after);
+        let cache = RegionCache::new(client.clone());
+        let found = cache.get_region_by_end_key(&vec![20].into()).await?;
+        assert_eq!(found, merged);
+        assert_eq!(client.get_region_count.load(SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_gap_before_a_key_is_an_error() {
+        let client = Arc::new(MockRetryClient::default());
+        let regions = vec![region(1, vec![], vec![10]), region(2, vec![20], vec![])];
+        client.set_regions(regions).await;
+        let cache = RegionCache::new(client.clone());
+        let found = cache.get_region_by_end_key(&vec![20].into()).await;
+        assert!(matches!(found, Err(Error::StringError(message))
+            if message.starts_with("the region before key")));
+        let asked = client.get_region_count.load(SeqCst);
+        assert_eq!(asked, 2 * super::MAX_RETRY_LOCATING_END_KEY as u64);
     }
 
     // a helper function to assert the cache is in expected state

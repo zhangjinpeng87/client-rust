@@ -86,6 +86,10 @@ pub struct MockPdClient {
     #[new(default)]
     region_for_key_hook:
         Option<Arc<dyn Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static>>,
+    /// Optional override for `region_for_end_key`.
+    #[new(default)]
+    region_for_end_key_hook:
+        Option<Arc<dyn Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static>>,
     /// Optional observer/override for leader cache updates.
     #[new(default)]
     update_leader_hook:
@@ -137,6 +141,15 @@ impl MockPdClient {
         F: Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static,
     {
         self.region_for_key_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Like [`Self::with_region_for_key_hook`], for `region_for_end_key`.
+    pub fn with_region_for_end_key_hook<F>(mut self, hook: F) -> MockPdClient
+    where
+        F: Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static,
+    {
+        self.region_for_end_key_hook = Some(Arc::new(hook));
         self
     }
 
@@ -239,6 +252,18 @@ impl PdClient for MockPdClient {
         };
 
         Ok(region)
+    }
+
+    async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        if let Some(hook) = &self.region_for_end_key_hook {
+            return hook(key);
+        }
+        [Self::region1(), Self::region2(), Self::region3()]
+            .into_iter()
+            .find(|region| region.contains_before(key))
+            .ok_or_else(|| Error::RegionForKeyNotFound {
+                key: key.clone().into(),
+            })
     }
 
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {

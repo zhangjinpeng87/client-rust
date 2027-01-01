@@ -7,6 +7,8 @@ use crate::BoundRange;
 use crate::Key;
 use crate::KvPair;
 use crate::Result;
+use crate::ScanPage;
+use crate::ScanPageOptions;
 use crate::Scanner;
 use crate::Transaction;
 use crate::Value;
@@ -62,6 +64,47 @@ impl Snapshot {
     pub async fn scanner(&mut self, range: impl Into<BoundRange>) -> Result<Scanner<'_>> {
         debug!("creating scanner on snapshot");
         self.transaction.scanner(range).await
+    }
+
+    /// Read the first pairs of a range from the region where it begins, or its last pairs from the
+    /// region where it ends.
+    ///
+    /// This sends one request to one region, where [`scan`](Snapshot::scan) sends one to each
+    /// region of the range, however few pairs it needs. To read on, scan what the page says is
+    /// left of the range. Unlike [`scanner`](Snapshot::scanner), this can go in reverse, and each
+    /// page has a limit of its own.
+    ///
+    /// An empty range has no pairs. In reverse, the range needs an end key unless the client uses
+    /// a keyspace.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use tikv_client::{BoundRange, ScanPageOptions, TransactionClient, TransactionOptions};
+    /// # futures::executor::block_on(async {
+    /// # let client = TransactionClient::new(vec!["192.168.0.100"]).await.unwrap();
+    /// # let ts = client.current_timestamp().await.unwrap();
+    /// let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic());
+    /// let options = ScanPageOptions {
+    ///     limit: 1024,
+    ///     reverse: true,
+    ///     ..Default::default()
+    /// };
+    /// let mut rest = Some(BoundRange::from("bar".to_owned().."foo".to_owned()));
+    /// while let Some(range) = rest {
+    ///     let page = snapshot.scan_page(range, options).await.unwrap();
+    ///     // Process the pairs...
+    ///     rest = page.rest;
+    /// }
+    /// # });
+    /// ```
+    pub async fn scan_page(
+        &mut self,
+        range: impl Into<BoundRange>,
+        options: ScanPageOptions,
+    ) -> Result<ScanPage> {
+        debug!("invoking scan_page request on snapshot");
+        self.transaction.scan_page(range, options).await
     }
 
     /// Scan a range, return at most `limit` keys that lying in the range.
