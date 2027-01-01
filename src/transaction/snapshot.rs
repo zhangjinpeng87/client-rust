@@ -57,6 +57,19 @@ impl Snapshot {
         self.transaction.scan(range, limit).await
     }
 
+    /// Send a coprocessor request over `range` at this snapshot's
+    /// timestamp; see [`Transaction::coprocessor`].
+    pub async fn coprocessor(
+        &mut self,
+        tp: i64,
+        data: Vec<u8>,
+        range: impl Into<BoundRange>,
+        options: crate::transaction::CoprocessorOptions,
+    ) -> Result<Vec<crate::transaction::CoprocessorResponse>> {
+        debug!("invoking coprocessor request on snapshot");
+        self.transaction.coprocessor(tp, data, range, options).await
+    }
+
     /// Scan a range incrementally, buffering at most one batch of pairs in memory.
     ///
     /// Equivalent of client-go's `KVSnapshot.Iter(start, end)`; see
