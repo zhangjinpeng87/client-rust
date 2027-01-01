@@ -605,11 +605,19 @@ impl<PdC: PdClient> Transaction<PdC> {
             return Err(Error::DuplicateKeyInsertion);
         }
         if self.is_pessimistic() {
-            self.pessimistic_lock(
-                iter::once((key.clone(), kvrpcpb::Assertion::NotExist)),
-                false,
-            )
-            .await?;
+            if !self.buffer.is_locked_exclusive(&key) {
+                self.pessimistic_lock(
+                    iter::once((key.clone(), kvrpcpb::Assertion::NotExist)),
+                    false,
+                )
+                .await?;
+            } else if !self.buffer.is_deleted(&key)
+                && !self.read_held(vec![key.clone()]).await?.is_empty()
+            {
+                // Prewrite doesn't check that the key is absent if the transaction
+                // holds its lock.
+                return Err(Error::DuplicateKeyInsertion);
+            }
         }
         self.buffer.insert(key, value.into());
         Ok(())
@@ -969,6 +977,12 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Once resolved it acquires locks on the keys in TiKV.
     /// A lock prevents other transactions from mutating the entry until it is released.
     ///
+    /// Keys that the transaction holds already are not locked again. A lock can get lost: once
+    /// its TTL has passed without a heartbeat, because this process was paused for example,
+    /// another transaction may resolve it and commit a write to the key. TiKV would grant the
+    /// lock a second time, and the commit would then overwrite that write. Without a second
+    /// request TiKV finds the lock missing in prewrite, and the commit fails.
+    ///
     /// # Panics
     ///
     /// Only valid for pessimistic transactions, panics if called on an optimistic transaction.
@@ -984,11 +998,22 @@ impl<PdC: PdClient> Transaction<PdC> {
         {
             return Err(Error::SharedLockUpgrade);
         }
-        self.pessimistic_lock_in_mode(keys, need_value, false).await
+        let (held, new): (Vec<_>, Vec<_>) = keys
+            .into_iter()
+            .partition(|k| self.buffer.is_locked_exclusive(&k.clone().key()));
+        let mut pairs = self
+            .pessimistic_lock_in_mode(new, need_value, false)
+            .await?;
+        if need_value {
+            let held = held.into_iter().map(|k| k.key()).collect();
+            pairs.extend(self.read_held(held).await?);
+        }
+        Ok(pairs)
     }
 
-    /// Pessimistically locks `keys` in shared mode. Keys the transaction holds exclusively
-    /// already are locked again in exclusive mode, so that they stay exclusive.
+    /// Pessimistically locks `keys` in shared mode. Keys that the transaction holds already, in
+    /// either mode, are not locked again (see `pessimistic_lock`), so that the ones that it holds
+    /// exclusively stay exclusive.
     async fn pessimistic_lock_shared(
         &mut self,
         keys: impl IntoIterator<Item = Key>,
@@ -998,8 +1023,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        // The primary lock must still be held: a failed re-lock of the primary can have
-        // rolled it back while `primary_key` stays set.
         let has_exclusive_primary = self
             .buffer
             .get_primary_key()
@@ -1007,32 +1030,24 @@ impl<PdC: PdClient> Transaction<PdC> {
         if !has_exclusive_primary {
             return Err(Error::SharedLockWithoutPrimary);
         }
-        let (exclusive, rest): (Vec<Key>, Vec<Key>) = keys
+        let (held, new): (Vec<Key>, Vec<Key>) = keys
             .into_iter()
-            .partition(|k| self.buffer.is_locked_exclusive(k));
-        // Keys this transaction holds in shared mode already are not locked again: TiKV
-        // does not return the value when a transaction re-acquires its own shared lock.
-        let (held, shared): (Vec<Key>, Vec<Key>) = rest
-            .into_iter()
-            .partition(|k| self.buffer.is_locked_shared(k));
-        let mut pairs = self
-            .pessimistic_lock_in_mode(exclusive, need_value, false)
-            .await?;
-        pairs.extend(
-            self.pessimistic_lock_in_mode(shared, need_value, true)
-                .await?,
-        );
-        if need_value && !held.is_empty() {
-            pairs.extend(self.read_shared_held(held).await?);
+            .partition(|k| self.buffer.is_locked_exclusive(k) || self.buffer.is_locked_shared(k));
+        let mut pairs = self.pessimistic_lock_in_mode(new, need_value, true).await?;
+        if need_value {
+            pairs.extend(self.read_held(held).await?);
         }
         Ok(pairs)
     }
 
-    /// Reads the latest committed values of keys that this transaction holds in shared mode.
-    /// No other transaction can commit a write to them while the shared locks are held, and
-    /// reads ignore shared locks, so a read at a fresh timestamp returns what locking them
-    /// returned.
-    async fn read_shared_held(&mut self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
+    /// Reads the latest committed values of keys that this transaction holds, in either mode.
+    /// No other transaction can commit a write to them while the locks are held, and reads
+    /// ignore pessimistic locks, so a read at a fresh timestamp returns what locking them
+    /// returned. If a lock got lost, the value can be a newer one, and the commit fails.
+    async fn read_held(&mut self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
         let read_ts = self.rpc.clone().get_timestamp().await?;
         let request = new_batch_get_request(keys.into_iter(), read_ts.clone());
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
@@ -1986,9 +2001,11 @@ mod tests {
     use crate::mock::MockKvClient;
     use crate::mock::MockPdClient;
     use crate::proto::kvrpcpb;
+    use crate::proto::kvrpcpb::prewrite_request::PessimisticAction;
     use crate::proto::pdpb::Timestamp;
     use crate::request::Keyspace;
     use crate::transaction::HeartbeatOption;
+    use crate::transaction::Mutation;
     use crate::TimestampExt;
     use crate::Transaction;
     use crate::TransactionOptions;
@@ -2254,8 +2271,7 @@ mod tests {
         assert_eq!(
             ops,
             vec![
-                (b"child".to_vec(), kvrpcpb::Op::PessimisticLock as i32),
-                // `child` is written already, so it stays exclusive.
+                // `child` is written already: it stays exclusive, and isn't locked again.
                 (b"child".to_vec(), kvrpcpb::Op::PessimisticLock as i32),
                 (
                     b"parent".to_vec(),
@@ -2318,8 +2334,7 @@ mod tests {
             .unwrap();
         let locks_before = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len();
 
-        // TiKV returns no value when a transaction locks its own shared lock again, so
-        // the value is read at a fresh timestamp instead.
+        // The value is read at a fresh timestamp.
         let value = txn.get_for_share(b"parent".to_vec()).await.unwrap();
         assert_eq!(value, Some(b"latest".to_vec()));
         assert_eq!(
@@ -2360,13 +2375,245 @@ mod tests {
             Keyspace::Disable,
         );
         txn.lock_keys(vec![b"primary".to_vec()]).await.unwrap();
-        // As after a failed re-lock rolled the primary back: `primary_key` stays set.
+        // `primary_key` stays set when the lock is gone.
         txn.buffer.unlock(&crate::Key::from(b"primary".to_vec()));
         assert!(txn.buffer.get_primary_key().is_some());
         assert!(matches!(
             txn.lock_keys_shared(vec![b"parent".to_vec()]).await,
             Err(crate::Error::SharedLockWithoutPrimary)
         ));
+        txn.rollback().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(Keyspace::Disable)]
+    #[case(Keyspace::Enable { keyspace_id: 7 })]
+    #[tokio::test]
+    async fn keys_held_already_are_not_locked_again(#[case] keyspace: Keyspace) {
+        use kvrpcpb::Op;
+
+        let key = || b"held".to_vec();
+        let value = || b"v".to_vec();
+        for (write, expected) in [
+            ("put", Op::Put),
+            ("delete", Op::Del),
+            ("batch_mutate", Op::Put),
+            ("lock_keys", Op::Lock),
+            ("get_for_update", Op::Lock),
+            ("get_for_share", Op::Lock),
+        ] {
+            let (pd_client, sent) = recording_pd_client();
+            let mut txn = Transaction::new(
+                Timestamp::from_version(10),
+                pd_client,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat),
+                keyspace,
+            );
+            txn.lock_keys(vec![key()]).await.unwrap();
+            match write {
+                "put" => txn.put(key(), value()).await.unwrap(),
+                "delete" => txn.delete(key()).await.unwrap(),
+                "batch_mutate" => txn
+                    .batch_mutate([Mutation::Put(key().into(), value())])
+                    .await
+                    .unwrap(),
+                "lock_keys" => txn.lock_keys(vec![key()]).await.unwrap(),
+                "get_for_update" => {
+                    let read = txn.get_for_update(key()).await.unwrap();
+                    assert_eq!(read, Some(b"latest".to_vec()));
+                }
+                "get_for_share" => {
+                    let read = txn.get_for_share(key()).await.unwrap();
+                    assert_eq!(read, Some(b"latest".to_vec()));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len(),
+                1,
+                "{write}"
+            );
+
+            // Prewrite is told that the key is locked, so that TiKV looks for the lock.
+            txn.commit().await.unwrap();
+            let prewrites = sent_of::<kvrpcpb::PrewriteRequest>(&sent);
+            assert_eq!(prewrites.len(), 1, "{write}");
+            assert_eq!(prewrites[0].mutations.len(), 1, "{write}");
+            assert_eq!(prewrites[0].mutations[0].op, expected as i32, "{write}");
+            assert_eq!(
+                prewrites[0].pessimistic_actions,
+                vec![PessimisticAction::DoPessimisticCheck as i32],
+                "{write}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_keys_are_locked_beside_the_held_ones_that_are_read() {
+        let (pd_client, sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        txn.lock_keys(vec![b"a".to_vec(), b"b".to_vec()])
+            .await
+            .unwrap();
+        // The mock returns no values from lock requests, so the pairs are the ones read.
+        let pairs = txn
+            .batch_get_for_update(vec![b"b".to_vec(), b"c".to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(
+            pairs,
+            vec![crate::KvPair::new(b"b".to_vec(), b"latest".to_vec())]
+        );
+        let locked: Vec<Vec<Vec<u8>>> = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent)
+            .into_iter()
+            .map(|r| r.mutations.into_iter().map(|m| m.key).collect())
+            .collect();
+        assert_eq!(
+            locked,
+            vec![vec![b"a".to_vec(), b"b".to_vec()], vec![b"c".to_vec()]]
+        );
+        let read: Vec<Vec<Vec<u8>>> = sent_of::<kvrpcpb::BatchGetRequest>(&sent)
+            .into_iter()
+            .map(|r| r.keys)
+            .collect();
+        assert_eq!(read, vec![vec![b"b".to_vec()]]);
+        txn.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inserting_a_held_key_checks_that_it_is_absent() {
+        // The recording mock has a value for each key that is read.
+        for (before, expected) in [
+            ("lock", Err(())),
+            ("put", Err(())),
+            ("delete", Ok(kvrpcpb::Op::Put)),
+        ] {
+            let (pd_client, sent) = recording_pd_client();
+            let mut txn = Transaction::new(
+                Timestamp::from_version(10),
+                pd_client,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat),
+                Keyspace::Disable,
+            );
+            let key = b"k".to_vec();
+            match before {
+                "lock" => txn.lock_keys(vec![key.clone()]).await.unwrap(),
+                "put" => txn.put(key.clone(), b"v".to_vec()).await.unwrap(),
+                "delete" => txn.delete(key.clone()).await.unwrap(),
+                _ => unreachable!(),
+            }
+            let inserted = txn.insert(key.clone(), b"new".to_vec()).await;
+            assert_eq!(
+                sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len(),
+                1,
+                "{before}"
+            );
+            match expected {
+                Err(()) => {
+                    assert!(
+                        matches!(inserted, Err(crate::Error::DuplicateKeyInsertion)),
+                        "{before}: {inserted:?}"
+                    );
+                    txn.rollback().await.unwrap();
+                }
+                Ok(op) => {
+                    inserted.unwrap();
+                    txn.commit().await.unwrap();
+                    let prewrites = sent_of::<kvrpcpb::PrewriteRequest>(&sent);
+                    assert_eq!(prewrites[0].mutations[0].op, op as i32, "{before}");
+                    assert_eq!(prewrites[0].mutations[0].value, b"new".to_vec(), "{before}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inserting_a_held_key_that_is_absent_keeps_the_insert() {
+        let prewritten = Arc::new(Mutex::new(Vec::new()));
+        let prewritten_cloned = prewritten.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req
+                    .downcast_ref::<kvrpcpb::PessimisticLockRequest>()
+                    .is_some()
+                {
+                    Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>)
+                } else if req.downcast_ref::<kvrpcpb::BatchGetRequest>().is_some() {
+                    Ok(Box::<kvrpcpb::BatchGetResponse>::default() as Box<dyn Any>)
+                } else if let Some(r) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    prewritten_cloned
+                        .lock()
+                        .unwrap()
+                        .extend(r.mutations.iter().map(|m| m.op));
+                    Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>)
+                } else {
+                    Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
+                }
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        txn.lock_keys(vec![b"k".to_vec()]).await.unwrap();
+        txn.insert(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(
+            *prewritten.lock().unwrap(),
+            vec![kvrpcpb::Op::Insert as i32]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_lock_request_keeps_the_locks_held_before_it() {
+        let rolled_back = Arc::new(Mutex::new(Vec::new()));
+        let rolled_back_cloned = rolled_back.clone();
+        // Keys from 10 on are in another Region, where locking fails.
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(r) = req.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+                    let mut resp = kvrpcpb::PessimisticLockResponse::default();
+                    if r.mutations[0].key[0] >= 10 {
+                        resp.errors.push(kvrpcpb::KeyError {
+                            deadlock: Some(Default::default()),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(Box::new(resp) as Box<dyn Any>)
+                } else if let Some(r) = req.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                    rolled_back_cloned.lock().unwrap().extend(r.keys.clone());
+                    Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+                } else {
+                    unreachable!("no other request is sent")
+                }
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        let (held, new, refused) = (vec![1], vec![2], vec![20]);
+        txn.lock_keys(vec![held.clone()]).await.unwrap();
+        let result = txn
+            .lock_keys(vec![held.clone(), new.clone(), refused.clone()])
+            .await;
+        assert!(result.is_err());
+        assert_eq!(*rolled_back.lock().unwrap(), vec![new.clone()]);
+        let holds = |k: &Vec<u8>| txn.buffer.is_locked_exclusive(&crate::Key::from(k.clone()));
+        assert!(holds(&held));
+        assert!(!holds(&new));
+        assert!(!holds(&refused));
         txn.rollback().await.unwrap();
     }
 

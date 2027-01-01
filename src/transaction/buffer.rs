@@ -247,6 +247,11 @@ impl Buffer {
         }
     }
 
+    /// Whether the transaction has deleted the key.
+    pub fn is_deleted(&self, key: &Key) -> bool {
+        matches!(self.entry_map.get(key), Some(BufferEntry::Del))
+    }
+
     /// Whether any key is locked in shared mode.
     pub fn has_shared_locks(&self) -> bool {
         !self.shared.is_empty()
@@ -499,6 +504,19 @@ mod tests {
 
     use super::*;
     use crate::internal_err;
+
+    #[test]
+    fn only_a_key_whose_last_write_is_a_delete_is_deleted() {
+        let key: Key = b"k".to_vec().into();
+        let mut buffer = Buffer::new(true);
+        assert!(!buffer.is_deleted(&key));
+        buffer.lock(key.clone());
+        assert!(!buffer.is_deleted(&key));
+        buffer.delete(key.clone());
+        assert!(buffer.is_deleted(&key));
+        buffer.insert(key.clone(), b"v".to_vec());
+        assert!(!buffer.is_deleted(&key));
+    }
 
     #[test]
     fn set_and_get_from_buffer() {

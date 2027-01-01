@@ -1274,6 +1274,111 @@ async fn txn_pessimistic_heartbeat() -> Result<()> {
     Ok(())
 }
 
+// A transaction whose locks expired while another one wrote the keys fails to commit, whatever
+// it does with the keys afterwards. It doesn't get the locks a second time.
+#[tokio::test]
+#[serial]
+async fn txn_lost_locks_fail_the_commit() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let after = [
+        "nothing",
+        "put",
+        "delete",
+        "insert",
+        "batch_mutate",
+        "lock_keys",
+        "get_for_update",
+        "get_for_share",
+        "lock_keys_shared",
+    ];
+    let primary = |op: &str| format!("primary of {op}");
+    let absent = ["insert"];
+    let mut setup = client.begin_pessimistic().await?;
+    for op in after.iter().filter(|op| !absent.contains(op)) {
+        setup.put(op.to_string(), "before".to_owned()).await?;
+    }
+    setup.put("unchanged".to_owned(), "before").await?;
+    setup.commit().await?;
+
+    let options =
+        || TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat);
+    let mut paused = Vec::new();
+    for op in after {
+        let mut txn = client.begin_with_options(options()).await?;
+        txn.put(primary(op), "paused".to_owned()).await?;
+        if op == "lock_keys_shared" {
+            txn.lock_keys_shared(vec![op.to_owned()]).await?;
+        } else {
+            txn.lock_keys(vec![op.to_owned()]).await?;
+        }
+        paused.push((op, txn));
+    }
+    let mut unchanged = client.begin_with_options(options()).await?;
+    unchanged.put("unchanged".to_owned(), "after").await?;
+
+    tokio::time::sleep(tokio::time::Duration::from_secs(21)).await;
+
+    let mut other = client.begin_pessimistic().await?;
+    for op in after {
+        other.put(op.to_owned(), "other".to_owned()).await?;
+    }
+    other.commit().await?;
+    // This one takes the lock of the last one away, but writes nothing.
+    let mut reader = client.begin_pessimistic().await?;
+    reader.lock_keys(vec!["unchanged".to_owned()]).await?;
+    reader.rollback().await?;
+
+    for (op, mut txn) in paused {
+        let key = op.to_owned();
+        let other = Some(b"other".to_vec());
+        match op {
+            "nothing" => {}
+            "put" => txn.put(key, "paused".to_owned()).await?,
+            "delete" => txn.delete(key).await?,
+            "insert" => {
+                let inserted = txn.insert(key, "paused".to_owned()).await;
+                assert!(matches!(inserted, Err(Error::DuplicateKeyInsertion)));
+            }
+            "batch_mutate" => {
+                txn.batch_mutate([Mutation::Put(key.into(), b"paused".to_vec())])
+                    .await?
+            }
+            "lock_keys" => txn.lock_keys(vec![key]).await?,
+            "get_for_update" => assert_eq!(txn.get_for_update(key).await?, other),
+            "get_for_share" => assert_eq!(txn.get_for_share(key).await?, other),
+            "lock_keys_shared" => txn.lock_keys_shared(vec![key]).await?,
+            _ => unreachable!(),
+        }
+        let error = txn.commit().await.expect_err(op);
+        assert!(
+            format!("{error:?}").contains("PessimisticLockNotFound"),
+            "{op}: {error:?}"
+        );
+        txn.rollback().await?;
+    }
+    // TiKV still commits if nobody wrote the key in the meantime.
+    unchanged.put("unchanged".to_owned(), "last").await?;
+    unchanged.commit().await?;
+
+    let mut snapshot = client.snapshot(
+        client.current_timestamp().await?,
+        TransactionOptions::default(),
+    );
+    for op in after {
+        let value = snapshot.get(op.to_owned()).await?;
+        assert_eq!(value, Some(b"other".to_vec()), "{op}");
+        assert_eq!(snapshot.get(primary(op)).await?, None, "{op}");
+    }
+    assert_eq!(
+        snapshot.get("unchanged".to_owned()).await?,
+        Some(b"last".to_vec())
+    );
+    Ok(())
+}
+
 // It tests very basic functionality of atomic operations (put, cas, delete).
 #[tokio::test]
 #[serial]
