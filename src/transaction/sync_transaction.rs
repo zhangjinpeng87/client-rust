@@ -134,6 +134,16 @@ impl SyncTransaction {
         safe_block_on(&self.runtime, self.inner.lock_keys(keys))
     }
 
+    /// Lock the given keys as they were at `for_update_ts`.
+    /// See [`Transaction::lock_keys_at`](crate::Transaction::lock_keys_at).
+    pub fn lock_keys_at(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        for_update_ts: Timestamp,
+    ) -> Result<()> {
+        safe_block_on(&self.runtime, self.inner.lock_keys_at(keys, for_update_ts))
+    }
+
     /// Commit the transaction.
     pub fn commit(&mut self) -> Result<Option<Timestamp>> {
         safe_block_on(&self.runtime, self.inner.commit())

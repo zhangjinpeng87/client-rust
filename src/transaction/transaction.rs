@@ -742,6 +742,60 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    /// Lock the given keys like [`lock_keys`](Transaction::lock_keys) does in pessimistic mode, but
+    /// only as they were at `for_update_ts`: if one of them was written after that, this fails
+    /// with a write conflict and locks none of them. The other lock calls take a fresh timestamp
+    /// and lock the newest version, whatever it is.
+    ///
+    /// With the start timestamp, that is the check that an optimistic transaction makes when it
+    /// commits. It is for keys that the transaction writes without having locked them when it
+    /// read them. Keys that the transaction holds already are left as they are.
+    ///
+    /// Only pessimistic transactions support this; others return
+    /// [`Error::InvalidTransactionType`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use tikv_client::{Config, TransactionClient};
+    /// # futures::executor::block_on(async {
+    /// # let client = TransactionClient::new(vec!["192.168.0.100"]).await.unwrap();
+    /// let mut txn = client.begin_pessimistic().await.unwrap();
+    /// let key = "TiKV".to_owned();
+    /// let value = txn.get(key.clone()).await.unwrap().unwrap_or_default();
+    /// txn.lock_keys_at(vec![key.clone()], txn.start_timestamp()).await.unwrap();
+    /// // Nobody has written the key since it was read.
+    /// txn.put(key, [value, b"!".to_vec()].concat()).await.unwrap();
+    /// txn.commit().await.unwrap();
+    /// # });
+    /// ```
+    pub async fn lock_keys_at(
+        &mut self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        for_update_ts: Timestamp,
+    ) -> Result<()> {
+        debug!("invoking transactional lock_keys_at request");
+        self.check_allow_operation().await?;
+        if !self.is_pessimistic() {
+            return Err(Error::InvalidTransactionType);
+        }
+        let keyspace = self.keyspace;
+        let keys: Vec<Key> = keys
+            .into_iter()
+            .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn))
+            .collect();
+        if keys.iter().any(|k| self.buffer.is_locked_shared(k)) {
+            return Err(Error::SharedLockUpgrade);
+        }
+        let new: Vec<Key> = keys
+            .into_iter()
+            .filter(|k| !self.buffer.is_locked_exclusive(k))
+            .collect();
+        self.pessimistic_lock_in_mode(new, false, false, Some(for_update_ts))
+            .await?;
+        Ok(())
+    }
+
     /// Commits the actions of the transaction. On success, we return the commit timestamp (or
     /// `None` if there was nothing to commit).
     ///
@@ -1002,7 +1056,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .into_iter()
             .partition(|k| self.buffer.is_locked_exclusive(&k.clone().key()));
         let mut pairs = self
-            .pessimistic_lock_in_mode(new, need_value, false)
+            .pessimistic_lock_in_mode(new, need_value, false, None)
             .await?;
         if need_value {
             let held = held.into_iter().map(|k| k.key()).collect();
@@ -1033,7 +1087,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         let (held, new): (Vec<Key>, Vec<Key>) = keys
             .into_iter()
             .partition(|k| self.buffer.is_locked_exclusive(k) || self.buffer.is_locked_shared(k));
-        let mut pairs = self.pessimistic_lock_in_mode(new, need_value, true).await?;
+        let mut pairs = self
+            .pessimistic_lock_in_mode(new, need_value, true, None)
+            .await?;
         if need_value {
             pairs.extend(self.read_held(held).await?);
         }
@@ -1062,11 +1118,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         plan.execute().await
     }
 
+    /// Requests the locks of `keys`, at a fresh timestamp unless there is a `for_update_ts`.
     async fn pessimistic_lock_in_mode(
         &mut self,
         keys: Vec<impl PessimisticLock>,
         need_value: bool,
         shared: bool,
+        for_update_ts: Option<Timestamp>,
     ) -> Result<Vec<KvPair>> {
         assert!(
             matches!(self.options.kind, TransactionKind::Pessimistic(_)),
@@ -1091,7 +1149,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             .buffer
             .get_primary_key()
             .unwrap_or_else(|| first_key.clone());
-        let for_update_ts = self.rpc.clone().get_timestamp().await?;
+        let for_update_ts = match for_update_ts {
+            Some(ts) => ts,
+            None => self.rpc.clone().get_timestamp().await?,
+        };
         self.options.push_for_update_ts(for_update_ts.clone());
         let new_request = if shared {
             new_shared_pessimistic_lock_request
@@ -2484,6 +2545,59 @@ mod tests {
             .collect();
         assert_eq!(read, vec![vec![b"b".to_vec()]]);
         txn.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keys_are_locked_as_they_were_at_a_timestamp() {
+        let (pd_client, sent) = recording_pd_client();
+        let options =
+            TransactionOptions::new_pessimistic().heartbeat_option(HeartbeatOption::NoHeartbeat);
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client.clone(),
+            options,
+            Keyspace::Disable,
+        );
+        txn.lock_keys(vec![b"held".to_vec()]).await.unwrap();
+        txn.lock_keys_shared(vec![b"shared".to_vec()])
+            .await
+            .unwrap();
+        let before = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).len();
+        let start = txn.start_timestamp();
+        txn.lock_keys_at(
+            vec![b"a".to_vec(), b"held".to_vec(), b"b".to_vec()],
+            start.clone(),
+        )
+        .await
+        .unwrap();
+        // Once more: now they are all held.
+        txn.lock_keys_at(vec![b"a".to_vec(), b"b".to_vec()], start.clone())
+            .await
+            .unwrap();
+        let locks = sent_of::<kvrpcpb::PessimisticLockRequest>(&sent).split_off(before);
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].for_update_ts, 10);
+        assert!(!locks[0].return_values);
+        let keys: Vec<Vec<u8>> = locks[0].mutations.iter().map(|m| m.key.clone()).collect();
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert!(matches!(
+            txn.lock_keys_at(vec![b"shared".to_vec()], start.clone())
+                .await,
+            Err(crate::Error::SharedLockUpgrade)
+        ));
+        txn.rollback().await.unwrap();
+
+        let mut optimistic = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            TransactionOptions::new_optimistic(),
+            Keyspace::Disable,
+        );
+        assert!(matches!(
+            optimistic.lock_keys_at(vec![b"k".to_vec()], start).await,
+            Err(crate::Error::InvalidTransactionType)
+        ));
+        optimistic.rollback().await.unwrap();
     }
 
     #[tokio::test]

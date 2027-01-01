@@ -1274,6 +1274,66 @@ async fn txn_pessimistic_heartbeat() -> Result<()> {
     Ok(())
 }
 
+// Keys that are locked as they were at the start of the transaction are a write conflict if they
+// were written since, by a put or by a delete.
+#[tokio::test]
+#[serial]
+async fn txn_lock_keys_at() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let key = |s: &str| s.to_owned();
+    let mut setup = client.begin_pessimistic().await?;
+    for k in ["same", "put", "deleted"] {
+        setup.put(key(k), "before".to_owned()).await?;
+    }
+    setup.commit().await?;
+
+    let mut txn = client.begin_pessimistic().await?;
+    let mut other = client.begin_pessimistic().await?;
+    other.put(key("put"), "other".to_owned()).await?;
+    other.put(key("added"), "other".to_owned()).await?;
+    other.delete(key("deleted")).await?;
+    other.commit().await?;
+
+    let start = txn.start_timestamp();
+    for written in ["put", "added", "deleted"] {
+        let error = txn
+            .lock_keys_at(vec![key("same"), key(written)], start.clone())
+            .await
+            .expect_err(written);
+        assert!(
+            format!("{error:?}").contains("conflict: Some"),
+            "{written}: {error:?}"
+        );
+    }
+    // None of the keys is locked after a conflict.
+    let mut other = client.begin_pessimistic().await?;
+    other
+        .lock_keys(vec![key("same"), key("put"), key("absent")])
+        .await?;
+    other.rollback().await?;
+
+    txn.lock_keys_at(vec![key("same"), key("absent")], start)
+        .await?;
+    txn.put(key("same"), "after".to_owned()).await?;
+    txn.put(key("absent"), "after".to_owned()).await?;
+    // A key that is locked at a fresh timestamp is no conflict.
+    txn.put(key("put"), "after".to_owned()).await?;
+    txn.commit().await?;
+
+    let mut snapshot = client.snapshot(
+        client.current_timestamp().await?,
+        TransactionOptions::default(),
+    );
+    for k in ["same", "absent", "put"] {
+        assert_eq!(snapshot.get(key(k)).await?, Some(b"after".to_vec()), "{k}");
+    }
+    assert_eq!(snapshot.get(key("deleted")).await?, None);
+    Ok(())
+}
+
 // A transaction whose locks expired while another one wrote the keys fails to commit, whatever
 // it does with the keys afterwards. It doesn't get the locks a second time.
 #[tokio::test]
