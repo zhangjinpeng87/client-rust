@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use futures::stream;
 use futures::stream::BoxStream;
+use futures::StreamExt;
 
+use super::plan::FirstRegion;
 use super::plan::PreserveShard;
 use crate::pd::PdClient;
 use crate::region::RegionWithLeader;
@@ -12,8 +15,10 @@ use crate::request::Dispatch;
 use crate::request::KvRequest;
 use crate::request::Plan;
 use crate::request::ResolveLock;
+use crate::store::range_intersection;
 use crate::store::RegionStore;
 use crate::store::Request;
+use crate::Key;
 use crate::Result;
 use std::fmt::Debug;
 
@@ -147,6 +152,37 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.shard = Some(shard.clone());
+        self.inner.apply_shard(shard)
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.inner.apply_store(store)
+    }
+}
+
+impl<P: Plan + Shardable<Shard = (Vec<u8>, Vec<u8>)>> Shardable for FirstRegion<P> {
+    type Shard = P::Shard;
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        let (pd_client, reverse) = (pd_client.clone(), self.reverse);
+        let (start, end) = self.range.clone();
+        let (start, end) = (Key::from(start), Key::from(end));
+        let shard = async move {
+            let region = if reverse {
+                pd_client.region_for_end_key(&end).await?
+            } else {
+                pd_client.region_for_key(&start).await?
+            };
+            let (start, end) = range_intersection(region.range(), (start, end));
+            Ok(((start.into(), end.into()), region))
+        };
+        stream::once(shard).boxed()
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
         self.inner.apply_shard(shard)
     }
 

@@ -7,26 +7,20 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 use log::debug;
-use tokio::time::sleep;
 
 use super::Transaction;
 use super::TransactionStatus;
-use crate::backoff::Backoff;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::pdpb::Timestamp;
-use crate::region::RegionWithLeader;
-use crate::request::plan::handle_region_error;
-use crate::request::plan::is_grpc_error;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
+use crate::request::ResponseWithShard;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
-use crate::store::HasKeyErrors;
-use crate::store::HasRegionError;
 use crate::transaction::buffer::MutationIterator;
 use crate::transaction::lowering::new_scan_request;
 use crate::BoundRange;
@@ -372,7 +366,8 @@ impl<PdC: PdClient> RegionReader<PdC> {
     ///
     /// The request is clamped to the first region overlapping the range, or in reverse the last
     /// one. A region error causes the key at that side of the range to be located again, so a
-    /// split never turns one page into a multi-region fan-out.
+    /// split never turns one page into a multi-region fan-out. Errors, locks and stores that fail
+    /// are handled as for other requests, see `RetryableMultiRegion`.
     ///
     /// What is left of the range follows client-go's `Scanner.getData`
     /// (txnkv/txnsnapshot/scan.go): a full page means more data may remain in
@@ -397,15 +392,22 @@ impl<PdC: PdClient> RegionReader<PdC> {
             reverse,
         } = options;
         let keyspace = self.keyspace;
-        let range: BoundRange = (start.clone(), end.clone()).into();
-        let (enc_start, enc_end) = range.encode_keyspace(keyspace, KeyMode::Txn).into_keys();
+        // The keys are bounds as they are. A conversion from a tuple would take
+        // the end key of one zero byte for the end of an inclusive range, after
+        // the empty key, which as an end means that there is none.
+        let bounds = |start: Key, end: Option<Key>| {
+            let end = end.map_or(Bound::Unbounded, Bound::Excluded);
+            BoundRange::new(Bound::Included(start), end)
+        };
+        let range = bounds(start.clone(), end.clone()).encode_keyspace(keyspace, KeyMode::Txn);
+        let (enc_start, enc_end) = range.clone().into_keys();
         // An empty end key is unbounded.
-        let enc_end = enc_end.unwrap_or_default();
+        let (enc_start, enc_end) = (Vec::from(enc_start), Vec::from(enc_end.unwrap_or_default()));
         let empty = !enc_end.is_empty() && enc_start >= enc_end;
         if empty || limit == 0 {
             return Ok(ScanPage {
                 pairs: Vec::new(),
-                rest: (!empty).then(|| (start, end).into()),
+                rest: (!empty).then(|| bounds(start, end)),
             });
         }
         if reverse && enc_end.is_empty() {
@@ -413,151 +415,53 @@ impl<PdC: PdClient> RegionReader<PdC> {
                 "a page in reverse needs a range with an end key".to_owned(),
             ));
         }
-        let mut region_backoff = self.retry_options.region_backoff.clone();
 
-        loop {
-            // Locate only the region at the side of the range where the scan
-            // goes on; paginating region-sequentially never needs the others.
-            // After a split, a retry can only select the child at that side. A
-            // key with no region is an error rather than EOF.
-            let region = if reverse {
-                self.pd_client.region_for_end_key(&enc_end).await?
-            } else {
-                self.pd_client.region_for_key(&enc_start).await?
-            };
-
-            // Clamp the request to the intersection of the region and the
-            // range. The region has the keys at this side of the range, so only
-            // the other side needs clamping: the next region's keys begin, or
-            // in reverse end, at `boundary`, if the range goes on there.
-            let boundary = if reverse {
-                Some(region.start_key()).filter(|region_start| *region_start > enc_start)
-            } else {
-                Some(region.end_key()).filter(|region_end| {
-                    !region_end.is_empty() && (enc_end.is_empty() || *region_end < enc_end)
-                })
-            };
-            let (span_start, span_end) = match &boundary {
-                Some(boundary) if reverse => (boundary, &enc_end),
-                Some(boundary) => (&enc_start, boundary),
-                None => (&enc_start, &enc_end),
-            };
-            let span = BoundRange::new(
-                Bound::Included(span_start.clone()),
-                match span_end.is_empty() {
-                    true => Bound::Unbounded,
-                    false => Bound::Excluded(span_end.clone()),
-                },
-            );
-
-            let region_store = match self
-                .pd_client
-                .clone()
-                .map_region_to_store(region.clone())
-                .await
-            {
-                Ok(store) => store,
-                Err(error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let request = new_scan_request(span, self.timestamp.clone(), limit, key_only, reverse);
-            let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
-                .single_region_with_store(region_store.clone())
-                .await
-            {
-                Ok(builder) => builder
-                    .resolve_lock(
-                        self.timestamp.clone(),
-                        self.retry_options.lock_backoff.clone(),
-                        keyspace,
-                    )
-                    .plan(),
-                Err(error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let mut response = match plan.execute().await {
-                Ok(response) => response,
-                Err(error) if is_grpc_error(&error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-
-            if let Some(region_error) = response.region_error() {
-                let Some(delay) = region_backoff.next_delay_duration() else {
-                    return Err(Error::RegionError(Box::new(region_error)));
-                };
-                let retry_immediately =
-                    handle_region_error(self.pd_client.clone(), region_error, region_store).await?;
-                if !retry_immediately {
-                    sleep(delay).await;
-                }
-                continue;
-            }
-            if let Some(errors) = response.key_errors() {
-                return Err(Error::MultipleKeyErrors(errors));
-            }
-
-            let page: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
-            let pairs = page.truncate_keyspace(keyspace);
-            // Where the next page goes on: its first key, or in reverse its end.
-            let next = if pairs.len() as u32 >= limit {
-                let last = pairs.last().expect("a full page is never empty");
-                let last = last.key().clone();
-                Some(if reverse { last } else { last.next_key() })
-            } else {
-                boundary.map(|boundary| boundary.truncate_keyspace(keyspace))
-            };
-            // A full page can land exactly on the end of the range; stop there
-            // instead of issuing an empty-range RPC for the next page.
-            let ended = |next: &Key| match &end {
-                _ if reverse => *next <= start,
-                Some(end) => !end.is_empty() && next >= end,
-                None => false,
-            };
-            let rest = next.filter(|next| !ended(next)).map(|next| {
-                let rest = if reverse {
-                    (start, Some(next))
-                } else {
-                    (next, end.clone())
-                };
-                rest.into()
-            });
-            return Ok(ScanPage { pairs, rest });
-        }
-    }
-
-    /// Invalidate the failed location and apply the transaction's region
-    /// backoff before locating the current start key again.
-    async fn retry_region_client_error(
-        &self,
-        region: &RegionWithLeader,
-        backoff: &mut Backoff,
-        error: Error,
-    ) -> Result<()> {
-        self.pd_client
-            .invalidate_region_cache(region.ver_id())
-            .await;
-        if is_grpc_error(&error) {
-            if let Ok(store_id) = region.get_store_id() {
-                self.pd_client.invalidate_store_cache(store_id).await;
-            }
-        }
-        let Some(delay) = backoff.next_delay_duration() else {
-            return Err(error);
+        let request = new_scan_request(range, self.timestamp.clone(), limit, key_only, reverse);
+        let plan = PlanBuilder::new(self.pd_client.clone(), keyspace, request)
+            .resolve_lock(
+                self.timestamp.clone(),
+                self.retry_options.lock_backoff.clone(),
+                keyspace,
+            )
+            .first_region((enc_start.clone(), enc_end.clone()), reverse)
+            .preserve_shard()
+            .retry_multi_region(self.retry_options.region_backoff.clone())
+            .plan();
+        let response = plan.execute().await?.pop();
+        let ResponseWithShard(response, (span_start, span_end)) =
+            response.expect("one region sends one response")?;
+        // Where the next region goes on with the range, if it does.
+        let boundary = if reverse {
+            Some(span_start).filter(|start| *start > enc_start)
+        } else {
+            Some(span_end).filter(|end| *end != enc_end)
         };
-        sleep(delay).await;
-        Ok(())
+
+        let page: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
+        let pairs = page.truncate_keyspace(keyspace);
+        // Where the next page goes on: its first key, or in reverse its end.
+        let next = if pairs.len() as u32 >= limit {
+            let last = pairs.last().expect("a full page is never empty");
+            let last = last.key().clone();
+            Some(if reverse { last } else { last.next_key() })
+        } else {
+            boundary.map(|boundary| Key::from(boundary).truncate_keyspace(keyspace))
+        };
+        // A full page can land exactly on the end of the range; stop there
+        // instead of issuing an empty-range RPC for the next page.
+        let ended = |next: &Key| match &end {
+            _ if reverse => *next <= start,
+            Some(end) => !end.is_empty() && next >= end,
+            None => false,
+        };
+        let rest = next.filter(|next| !ended(next)).map(|next| {
+            if reverse {
+                bounds(start, Some(next))
+            } else {
+                bounds(next, end.clone())
+            }
+        });
+        Ok(ScanPage { pairs, rest })
     }
 
     fn check_allow_operation(&self) -> Result<()> {
