@@ -23,6 +23,7 @@ use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
 use crate::transaction::buffer::MutationIterator;
 use crate::transaction::lowering::new_scan_request;
+use crate::transaction::requests::background_context;
 use crate::BoundRange;
 use crate::Error;
 use crate::Key;
@@ -106,6 +107,8 @@ pub struct ScanPageOptions {
     pub key_only: bool,
     /// From the end of the range to its start.
     pub reverse: bool,
+    /// Let other requests go first, and leave TiKV's block cache as it is.
+    pub background: bool,
 }
 
 /// A page of a scan, read by [`Snapshot::scan_page`](crate::Snapshot::scan_page).
@@ -390,6 +393,7 @@ impl<PdC: PdClient> RegionReader<PdC> {
             limit,
             key_only,
             reverse,
+            background,
         } = options;
         let keyspace = self.keyspace;
         // The keys are bounds as they are. A conversion from a tuple would take
@@ -416,7 +420,8 @@ impl<PdC: PdClient> RegionReader<PdC> {
             ));
         }
 
-        let request = new_scan_request(range, self.timestamp.clone(), limit, key_only, reverse);
+        let mut request = new_scan_request(range, self.timestamp.clone(), limit, key_only, reverse);
+        request.context = background.then(background_context);
         let plan = PlanBuilder::new(self.pd_client.clone(), keyspace, request)
             .resolve_lock(
                 self.timestamp.clone(),
