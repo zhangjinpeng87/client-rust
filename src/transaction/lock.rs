@@ -993,6 +993,61 @@ mod tests {
         assert_eq!(result.resolved_locks, 4);
     }
 
+    /// When a Region has no leader for a while, its part of the range is scanned again, and not
+    /// that of all Regions after it, which may have no leader either.
+    #[tokio::test]
+    async fn cleanup_locks_scans_only_the_region_again_that_failed() {
+        let scans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scans_cloned = scans.clone();
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<kvrpcpb::ScanLockRequest>()
+                    .expect("only ScanLock is sent");
+                let mut scans = scans_cloned.lock().unwrap();
+                let range = (req.start_key.clone(), req.end_key.clone());
+                let mut response = kvrpcpb::ScanLockResponse::default();
+                if !scans.contains(&range) {
+                    response.region_error = Some(errorpb::Error {
+                        not_leader: Some(errorpb::NotLeader::default()),
+                        ..Default::default()
+                    });
+                }
+                scans.push(range);
+                Ok(Box::new(response) as Box<dyn Any>)
+            },
+        )));
+        let req = crate::transaction::lowering::new_scan_lock_request(
+            (vec![1u8]..).into(),
+            &crate::timestamp::TimestampExt::from_version(100),
+            1024,
+        );
+        crate::request::PlanBuilder::new(client, Keyspace::Disable, req)
+            .cleanup_locks(
+                ResolveLocksContext::default(),
+                ResolveLocksOptions::default(),
+                Backoff::no_backoff(),
+                Keyspace::Disable,
+            )
+            .retry_multi_region(Backoff::no_jitter_backoff(1, 1, 3))
+            .extract_error()
+            .merge(crate::request::Collect)
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+
+        let mut scans = scans.lock().unwrap().clone();
+        scans.sort();
+        let regions = [
+            (vec![1], vec![10]),
+            (vec![10], vec![250, 250]),
+            (vec![250, 250], vec![]),
+        ];
+        // Each twice.
+        assert_eq!(scans, regions.map(|r| [r.clone(), r]).concat());
+    }
+
     #[test]
     fn shared_lock_wrappers_are_expanded_into_their_holders() {
         let plain = kvrpcpb::LockInfo {

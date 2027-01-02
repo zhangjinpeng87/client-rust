@@ -8,6 +8,9 @@ use rand::thread_rng;
 use rand::Rng;
 
 pub const DEFAULT_REGION_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
+/// For the locks of all Regions, as garbage collection looks for them: waits up to 100 seconds for
+/// the leader of a Region, like client-go (`gcResolveLockMaxBackoff`).
+pub(crate) const CLEANUP_LOCKS_REGION_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 208);
 pub const DEFAULT_STORE_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 1000, 10);
 pub const OPTIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
 pub const PESSIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
@@ -37,7 +40,7 @@ impl Backoff {
             BackoffKind::None => None,
             BackoffKind::NoJitter => {
                 let delay_ms = self.max_delay_ms.min(self.current_delay_ms);
-                self.current_delay_ms <<= 1;
+                self.current_delay_ms = self.current_delay_ms.saturating_mul(2);
 
                 Some(Duration::from_millis(delay_ms))
             }
@@ -46,7 +49,7 @@ impl Backoff {
 
                 let mut rng = thread_rng();
                 let delay_ms: u64 = rng.gen_range(0..delay_ms);
-                self.current_delay_ms <<= 1;
+                self.current_delay_ms = self.current_delay_ms.saturating_mul(2);
 
                 Some(Duration::from_millis(delay_ms))
             }
@@ -56,7 +59,7 @@ impl Backoff {
 
                 let mut rng = thread_rng();
                 let delay_ms: u64 = rng.gen_range(0..half_delay_ms) + half_delay_ms;
-                self.current_delay_ms <<= 1;
+                self.current_delay_ms = self.current_delay_ms.saturating_mul(2);
 
                 Some(Duration::from_millis(delay_ms))
             }
@@ -225,6 +228,35 @@ mod test {
             Some(Duration::from_millis(7))
         );
         assert_eq!(backoff.next_delay_duration(), None);
+    }
+
+    /// Doubling a delay 64 times must not make it zero: then the last retries would not wait.
+    #[test]
+    fn many_attempts_all_wait() {
+        for mut backoff in [
+            Backoff::no_jitter_backoff(2, 500, 208),
+            Backoff::equal_jitter_backoff(2, 500, 208),
+        ] {
+            let mut delays = Vec::new();
+            while let Some(delay) = backoff.next_delay_duration() {
+                delays.push(delay);
+            }
+            assert_eq!(delays.len(), 208);
+            assert!(delays[8..].iter().all(|d| d.as_millis() >= 250));
+        }
+        // It must not panic either, as it has no delay to choose from if there is nothing left.
+        let mut backoff = Backoff::full_jitter_backoff(2, 500, 208);
+        assert_eq!(
+            std::iter::from_fn(|| backoff.next_delay_duration()).count(),
+            208
+        );
+    }
+
+    #[test]
+    fn locks_of_all_regions_wait_long_for_a_leader() {
+        let mut backoff = CLEANUP_LOCKS_REGION_BACKOFF;
+        let waits: Duration = std::iter::from_fn(|| backoff.next_delay_duration()).sum();
+        assert_eq!(waits.as_secs(), 100);
     }
 
     #[test]

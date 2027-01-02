@@ -540,6 +540,8 @@ impl Shardable for kvrpcpb::ScanLockRequest {
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.start_key = shard.0;
+        // Without the end, a retry would go on to all Regions after this one.
+        self.end_key = shard.1;
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {

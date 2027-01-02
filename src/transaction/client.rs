@@ -6,7 +6,7 @@ use std::time::Duration;
 use log::debug;
 use log::info;
 
-use crate::backoff::{DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
+use crate::backoff::{CLEANUP_LOCKS_REGION_BACKOFF, DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
 use crate::config::Config;
 use crate::pd::ttl_seconds;
 use crate::pd::PdClient;
@@ -345,7 +345,7 @@ impl Client {
         let req = new_scan_lock_request(range, safepoint, options.batch_size);
         let plan = crate::request::PlanBuilder::new(self.pd.clone(), self.keyspace, req)
             .cleanup_locks(ctx.clone(), options, backoff, self.keyspace)
-            .retry_multi_region(DEFAULT_REGION_BACKOFF)
+            .retry_multi_region(CLEANUP_LOCKS_REGION_BACKOFF)
             .extract_error()
             .merge(crate::request::Collect)
             .plan();
