@@ -193,6 +193,16 @@ impl<P: Plan + Shardable<Shard = (Vec<u8>, Vec<u8>)>> Shardable for FirstRegion<
 
 impl<P: Plan + Shardable, PdC: PdClient> Shardable for ResolveLock<P, PdC> {
     impl_inner_shardable!();
+
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self {
+        ResolveLock {
+            inner: self.inner.clone_then_apply_shard(shard),
+            timestamp: self.timestamp.clone(),
+            pd_client: self.pd_client.clone(),
+            backoff: self.backoff.clone(),
+            keyspace: self.keyspace,
+        }
+    }
 }
 
 impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
@@ -347,7 +357,13 @@ mod test {
     use rand::thread_rng;
     use rand::Rng;
 
-    use super::Batchable;
+    use super::*;
+    use crate::backoff::Backoff;
+    use crate::mock::MockPdClient;
+    use crate::proto::pdpb::Timestamp;
+    use crate::request::Keyspace;
+    use crate::timestamp::TimestampExt;
+    use async_trait::async_trait;
 
     #[test]
     fn test_batches() {
@@ -387,6 +403,62 @@ mod test {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0], items[i]);
         }
+    }
+
+    /// A plan for many keys that must not be cloned as a whole.
+    struct Keys(Vec<u8>);
+
+    impl Clone for Keys {
+        fn clone(&self) -> Self {
+            panic!("all keys are cloned for one shard")
+        }
+    }
+
+    #[async_trait]
+    impl Plan for Keys {
+        type Result = ();
+
+        async fn execute(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Shardable for Keys {
+        type Shard = Vec<u8>;
+
+        fn shards(
+            &self,
+            _: &Arc<impl PdClient>,
+        ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+            unreachable!()
+        }
+
+        fn apply_shard(&mut self, shard: Self::Shard) {
+            self.0 = shard;
+        }
+
+        fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self {
+            Keys(shard)
+        }
+
+        fn apply_store(&mut self, _: &RegionStore) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn resolving_locks_does_not_clone_the_other_shards() {
+        let plan = ResolveLock {
+            inner: Keys(vec![1, 2, 3]),
+            timestamp: Timestamp::from_version(10),
+            pd_client: Arc::new(MockPdClient::default()),
+            backoff: Backoff::no_backoff(),
+            keyspace: Keyspace::Enable { keyspace_id: 7 },
+        };
+        let shard = plan.clone_then_apply_shard(vec![2]);
+        assert_eq!(shard.inner.0, [2]);
+        assert_eq!(shard.timestamp, plan.timestamp);
+        assert_eq!(shard.keyspace, plan.keyspace);
     }
 
     struct BatchableTest;
