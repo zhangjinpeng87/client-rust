@@ -275,17 +275,63 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
-        // Only need to set secondary keys if we're sending the primary key.
-        if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
-            self.secondaries = vec![];
-        }
+        *self = self.clone_then_apply_shard(shard);
+    }
 
-        // Only if there is only one request to send
-        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
-            self.try_one_pc = false;
+    /// Clones nothing that is as long as the transaction, unless the shard needs it. A transaction
+    /// has as many shards as it has batches, so the work would grow with the square of its size.
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self {
+        // Every field is named, so that a new one can't be forgotten here.
+        let kvrpcpb::PrewriteRequest {
+            context,
+            mutations,
+            primary_lock,
+            start_version,
+            lock_ttl,
+            skip_constraint_check,
+            pessimistic_actions,
+            txn_size,
+            for_update_ts,
+            min_commit_ts,
+            use_async_commit,
+            secondaries,
+            try_one_pc,
+            max_commit_ts,
+            assertion_level,
+            for_update_ts_constraints,
+            txn_file_chunks,
+        } = self;
+        // Only the lock of the primary key names the other keys, and only for async commit.
+        let names_secondaries = *use_async_commit && shard.iter().any(|m| m.key == *primary_lock);
+        kvrpcpb::PrewriteRequest {
+            context: context.clone(),
+            primary_lock: primary_lock.clone(),
+            start_version: *start_version,
+            lock_ttl: *lock_ttl,
+            skip_constraint_check: *skip_constraint_check,
+            // One for each mutation. They are all the same, see `new_pessimistic_prewrite_request`.
+            pessimistic_actions: pessimistic_actions
+                .iter()
+                .take(shard.len())
+                .copied()
+                .collect(),
+            txn_size: *txn_size,
+            for_update_ts: *for_update_ts,
+            min_commit_ts: *min_commit_ts,
+            use_async_commit: *use_async_commit,
+            secondaries: if names_secondaries {
+                secondaries.clone()
+            } else {
+                vec![]
+            },
+            // Only if there is only one request to send.
+            try_one_pc: *try_one_pc && shard.len() == mutations.len(),
+            max_commit_ts: *max_commit_ts,
+            assertion_level: *assertion_level,
+            for_update_ts_constraints: for_update_ts_constraints.clone(),
+            txn_file_chunks: txn_file_chunks.clone(),
+            mutations: shard,
         }
-
-        self.mutations = shard;
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -344,6 +390,30 @@ impl Shardable for kvrpcpb::CommitRequest {
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.keys = shard;
+    }
+
+    /// Does not clone the keys of the other shards (see [`kvrpcpb::PrewriteRequest`]).
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self {
+        let kvrpcpb::CommitRequest {
+            context,
+            start_version,
+            keys: _,
+            commit_version,
+            commit_role,
+            primary_key,
+            use_async_commit,
+            is_txn_file,
+        } = self;
+        kvrpcpb::CommitRequest {
+            context: context.clone(),
+            start_version: *start_version,
+            keys: shard,
+            commit_version: *commit_version,
+            commit_role: *commit_role,
+            primary_key: primary_key.clone(),
+            use_async_commit: *use_async_commit,
+            is_txn_file: *is_txn_file,
+        }
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -1011,6 +1081,7 @@ mod tests {
     use super::CollectSecondaryLocks;
     use super::TransactionStatus;
     use super::TransactionStatusKind;
+    use crate::request::Shardable;
 
     /// The transaction whose secondary locks the merge tests check.
     const TXN_VERSION: u64 = 42;
@@ -1360,6 +1431,113 @@ mod tests {
                 panic!();
             }
         }
+    }
+
+    fn puts(keys: &[&str]) -> Vec<kvrpcpb::Mutation> {
+        keys.iter()
+            .map(|key| kvrpcpb::Mutation {
+                key: key.as_bytes().to_vec(),
+                value: b"v".to_vec(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// A request for one batch names the other keys of the transaction only if they are for the
+    /// lock of the primary key and the commit is asynchronous, and asks for 1PC only if there is
+    /// no other batch.
+    #[test]
+    fn a_batch_of_a_prewrite_has_only_what_it_needs() {
+        // The primary key is "b".
+        let (all, secondaries) = (["a", "b", "c", "d"], ["a", "c", "d"]);
+        for (async_commit, one_pc, batch, named, still_one_pc) in [
+            (false, false, &["a", "b"][..], &[][..], false),
+            (false, false, &all, &[], false),
+            (false, true, &["a", "b"], &[], false),
+            (false, true, &["c"], &[], false),
+            (false, true, &all, &[], true),
+            (true, false, &["a", "b"], &secondaries, false),
+            (true, false, &["c", "d"], &[], false),
+            (true, true, &["a", "b"], &secondaries, false),
+            (true, true, &["c"], &[], false),
+            (true, true, &all, &secondaries, true),
+        ] {
+            let mut whole =
+                super::new_pessimistic_prewrite_request(puts(&all), b"b".to_vec(), 10, 3000, 11);
+            whole.use_async_commit = async_commit;
+            whole.try_one_pc = one_pc;
+            if async_commit {
+                whole.secondaries = secondaries.map(|key| key.as_bytes().to_vec()).to_vec();
+            }
+            let what = format!("async: {async_commit}, 1PC: {one_pc}, {batch:?}");
+            let request = whole.clone_then_apply_shard(puts(batch));
+            let found: Vec<&str> = request
+                .secondaries
+                .iter()
+                .map(|key| std::str::from_utf8(key).unwrap())
+                .collect();
+            assert_eq!(found, named, "{what}");
+            assert_eq!(request.try_one_pc, still_one_pc, "{what}");
+            assert_eq!(request.use_async_commit, async_commit, "{what}");
+            assert_eq!(request.mutations, puts(batch), "{what}");
+            assert_eq!(request.pessimistic_actions.len(), batch.len(), "{what}");
+            let mut applied = whole.clone();
+            applied.apply_shard(puts(batch));
+            assert_eq!(applied, request, "{what}");
+
+            // The Region splits, and the batch is sent again in two.
+            for half in [&batch[..1], &batch[1..]] {
+                let again = request.clone_then_apply_shard(puts(half));
+                let has_primary = half.contains(&"b");
+                let named = if has_primary { named } else { &[] };
+                assert_eq!(again.secondaries.len(), named.len(), "{what}, {half:?}");
+                assert!(!again.try_one_pc, "{what}, {half:?}");
+                assert_eq!(again.pessimistic_actions.len(), half.len(), "{what}");
+            }
+        }
+    }
+
+    /// What is the same for the whole transaction is in the request for each batch.
+    #[test]
+    fn a_batch_keeps_what_all_batches_share() {
+        let context = Some(kvrpcpb::Context {
+            region_id: 7,
+            ..Default::default()
+        });
+        let prewrite = kvrpcpb::PrewriteRequest {
+            context: context.clone(),
+            mutations: puts(&["a", "b"]),
+            primary_lock: b"a".to_vec(),
+            start_version: 10,
+            lock_ttl: 3000,
+            skip_constraint_check: true,
+            pessimistic_actions: vec![1, 1],
+            txn_size: 2,
+            for_update_ts: 11,
+            min_commit_ts: 12,
+            use_async_commit: true,
+            secondaries: vec![b"b".to_vec()],
+            try_one_pc: true,
+            max_commit_ts: 13,
+            assertion_level: 2,
+            for_update_ts_constraints: vec![Default::default()],
+            txn_file_chunks: vec![14],
+        };
+        assert_eq!(prewrite.clone_then_apply_shard(puts(&["a", "b"])), prewrite);
+        let commit = kvrpcpb::CommitRequest {
+            context,
+            start_version: 10,
+            keys: vec![b"a".to_vec(), b"b".to_vec()],
+            commit_version: 20,
+            commit_role: 1,
+            primary_key: b"a".to_vec(),
+            use_async_commit: true,
+            is_txn_file: true,
+        };
+        let batch = commit.clone_then_apply_shard(vec![b"b".to_vec()]);
+        assert_eq!(batch.keys, vec![b"b".to_vec()]);
+        let keys = commit.keys.clone();
+        assert_eq!(batch.clone_then_apply_shard(keys), commit);
     }
 }
 

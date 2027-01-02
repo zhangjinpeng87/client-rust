@@ -1820,12 +1820,14 @@ impl<PdC: PdClient> Committer<PdC> {
 
         request.use_async_commit = self.options.async_commit;
         request.try_one_pc = self.options.try_one_pc;
-        request.secondaries = self
-            .mutations
-            .iter()
-            .filter(|m| self.primary_key.as_ref().unwrap() != m.key.as_ref())
-            .map(|m| m.key.clone())
-            .collect();
+        if self.options.async_commit {
+            request.secondaries = self
+                .mutations
+                .iter()
+                .filter(|m| self.primary_key.as_ref().unwrap() != m.key.as_ref())
+                .map(|m| m.key.clone())
+                .collect();
+        }
         // FIXME set max_commit_ts and min_commit_ts
 
         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
@@ -2405,6 +2407,68 @@ mod tests {
             .iter()
             .filter_map(|r| r.downcast_ref::<T>().cloned())
             .collect()
+    }
+
+    /// What a commit sends grows with its size and not with the square of it: each request has the
+    /// keys of its own batch. Only the lock of the primary key names all others, and only for async
+    /// commit.
+    #[rstest::rstest]
+    #[case(TransactionOptions::new_optimistic(), false)]
+    #[case(TransactionOptions::new_pessimistic(), false)]
+    #[case(TransactionOptions::new_pessimistic().try_one_pc(), false)]
+    #[case(TransactionOptions::new_optimistic().use_async_commit(), true)]
+    #[case(TransactionOptions::new_pessimistic().use_async_commit().try_one_pc(), true)]
+    #[tokio::test]
+    async fn a_large_commit_sends_each_key_once(
+        #[case] options: TransactionOptions,
+        #[case] async_commit: bool,
+    ) {
+        const KEYS: usize = 1000;
+        let (pd_client, sent) = recording_pd_client();
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            pd_client,
+            options.heartbeat_option(HeartbeatOption::NoHeartbeat),
+            Keyspace::Disable,
+        );
+        // In two Regions, in four batches of up to 16 KiB each.
+        let keys: Vec<Vec<u8>> = (0..KEYS)
+            .map(|i| {
+                let region = if i % 2 == 0 { 1 } else { 100 };
+                [&[region][..], format!("{i:04}").as_bytes()].concat()
+            })
+            .collect();
+        for key in &keys {
+            txn.put(key.clone(), vec![0; 95]).await.unwrap();
+        }
+        let primary: Vec<u8> = txn.buffer.get_primary_key().unwrap().into();
+        txn.commit().await.unwrap();
+
+        let prewrites = sent_of::<kvrpcpb::PrewriteRequest>(&sent);
+        assert_eq!(prewrites.len(), 8);
+        let mut written = Vec::new();
+        for request in &prewrites {
+            let has_primary = request.mutations.iter().any(|m| m.key == primary);
+            let mut named = request.secondaries.clone();
+            if async_commit && has_primary {
+                named.push(primary.clone());
+                named.sort();
+                let mut all = keys.clone();
+                all.sort();
+                assert_eq!(named, all);
+            } else {
+                assert_eq!(named, Vec::<Vec<u8>>::new());
+            }
+            assert!(!request.try_one_pc);
+            if !request.pessimistic_actions.is_empty() {
+                assert_eq!(request.pessimistic_actions.len(), request.mutations.len());
+            }
+            written.extend(request.mutations.iter().map(|m| m.key.clone()));
+        }
+        written.sort();
+        let mut all = keys;
+        all.sort();
+        assert_eq!(written, all);
     }
 
     #[tokio::test]
