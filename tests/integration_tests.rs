@@ -1556,6 +1556,7 @@ async fn txn_scan_page() -> Result<()> {
                     limit,
                     reverse,
                     key_only: false,
+                    background: false,
                 };
                 let (mut found, mut pages) = (Vec::new(), 0);
                 let mut rest = Some(BoundRange::from(key(start)..key(end)));

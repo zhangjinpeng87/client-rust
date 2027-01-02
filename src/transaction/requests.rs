@@ -1363,14 +1363,23 @@ mod tests {
     }
 }
 
-/// A transactional coprocessor request over one key range, read at
+/// The context of a request that lets others go first, and does not fill
+/// TiKV's block cache with what it reads.
+pub(crate) fn background_context() -> kvrpcpb::Context {
+    kvrpcpb::Context {
+        priority: kvrpcpb::CommandPri::Low as i32,
+        not_fill_cache: true,
+        ..Default::default()
+    }
+}
+
+/// A transactional coprocessor request over key ranges, read at
 /// `start_ts`. The request is split along Region boundaries; each Region's
-/// response is returned in key order.
+/// response is returned in the order of the ranges, and in key order.
 pub fn new_coprocessor_request(
     tp: i64,
     data: Vec<u8>,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
     start_ts: u64,
     paging_size: u64,
 ) -> crate::proto::coprocessor::Request {
@@ -1379,10 +1388,10 @@ pub fn new_coprocessor_request(
     req.data = data;
     req.start_ts = start_ts;
     req.paging_size = paging_size;
-    req.ranges = vec![crate::proto::coprocessor::KeyRange {
-        start: start_key,
-        end: end_key,
-    }];
+    req.ranges = ranges
+        .into_iter()
+        .map(|(start, end)| crate::proto::coprocessor::KeyRange { start, end })
+        .collect();
     req
 }
 
@@ -1397,8 +1406,10 @@ impl Shardable for crate::proto::coprocessor::Request {
         &self,
         pd_client: &Arc<impl PdClient>,
     ) -> BoxStream<'static, crate::Result<(Self::Shard, RegionWithLeader)>> {
-        let range = self.ranges.first().cloned().unwrap_or_default();
-        region_stream_for_range((range.start, range.end), pd_client.clone())
+        let pd_client = pd_client.clone();
+        stream::iter(self.ranges.clone())
+            .flat_map(move |r| region_stream_for_range((r.start, r.end), pd_client.clone()))
+            .boxed()
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -1431,6 +1442,8 @@ pub struct CoprocessorOptions {
     pub max_regions: usize,
     /// Regions running the request at once.
     pub concurrency: usize,
+    /// Let other requests go first, and leave TiKV's block cache as it is.
+    pub background: bool,
 }
 
 /// One Region's response to a coprocessor request.
@@ -1438,25 +1451,38 @@ pub struct CoprocessorOptions {
 pub struct CoprocessorResponse {
     /// The response payload.
     pub data: Vec<u8>,
+    /// The first key of the part of a range that the Region was asked about.
+    pub start: crate::Key,
+    /// The end of that part, which does not belong to it. Empty if it has no
+    /// end.
+    pub end: crate::Key,
     /// Set when the Region stopped before the end of its part of the
     /// request range: the first key it did not process.
     pub resume_key: Option<crate::Key>,
 }
 
-impl Merge<crate::proto::coprocessor::Response> for Collect {
+impl Merge<ResponseWithShard<crate::proto::coprocessor::Response, (Vec<u8>, Vec<u8>)>>
+    for CollectWithShard
+{
     type Out = Vec<CoprocessorResponse>;
 
     fn merge(
         &self,
-        input: Vec<crate::Result<crate::proto::coprocessor::Response>>,
-    ) -> crate::Result<Self::Out> {
+        input: Vec<
+            Result<ResponseWithShard<crate::proto::coprocessor::Response, (Vec<u8>, Vec<u8>)>>,
+        >,
+    ) -> Result<Self::Out> {
         input
             .into_iter()
             .map(|resp| {
-                resp.map(|resp| CoprocessorResponse {
-                    data: resp.data,
-                    resume_key: resp.range.map(|r| r.end.into()),
-                })
+                resp.map(
+                    |ResponseWithShard(resp, (start, end))| CoprocessorResponse {
+                        data: resp.data,
+                        start: start.into(),
+                        end: end.into(),
+                        resume_key: resp.range.map(|r| r.end.into()),
+                    },
+                )
             })
             .collect()
     }

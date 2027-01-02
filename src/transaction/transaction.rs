@@ -33,6 +33,7 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::Buffer;
 use crate::transaction::lock::format_key_for_log;
 use crate::transaction::lowering::*;
+use crate::transaction::requests::background_context;
 use crate::transaction::requests::new_coprocessor_request;
 use crate::transaction::requests::CoprocessorOptions;
 use crate::transaction::requests::CoprocessorResponse;
@@ -484,16 +485,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.scan_inner(range, limit, false, false).await
     }
 
-    /// Send a coprocessor request of type `tp` over `range`, read at this
+    /// Send a coprocessor request of type `tp` over `ranges`, read at this
     /// transaction's start timestamp.
     ///
     /// The request is split along Region boundaries and each Region runs it
-    /// over its part of the range. Responses come back in key order, one per
-    /// Region. Locks met by a Region are resolved and that Region is retried.
+    /// over its part of a range. Responses come back in the order of the
+    /// ranges and, in each of them, in key order, one per Region;
+    /// [`CoprocessorResponse::start`] and [`CoprocessorResponse::end`] say
+    /// which part one is about. Locks met by a Region are resolved and that
+    /// Region is retried.
     ///
     /// The request sees only committed data: writes buffered in this
     /// transaction are not visible to it. A caller that has buffered writes
-    /// in `range` must not use it.
+    /// in `ranges` must not use it.
     ///
     /// [`CoprocessorOptions`] bound the work:
     ///
@@ -502,71 +506,73 @@ impl<PdC: PdClient> Transaction<PdC> {
     ///   [`CoprocessorResponse::resume_key`] to the first key it did not
     ///   process.
     /// - `max_regions`, when not zero, sends the request only to the first
-    ///   `max_regions` Regions of the range (by the Region cache). If the
-    ///   range goes on past them, the last response's `resume_key` is the end
-    ///   of the part covered (unless that Region already stopped earlier), so
-    ///   callers that need only a few results, such as a limit, can continue
-    ///   Region batch by Region batch instead of contacting every Region at
-    ///   once.
+    ///   `max_regions` Regions of the ranges (by the Region cache), where each
+    ///   range counts for itself. If there are more, the last response's
+    ///   `resume_key` is where they start (unless that Region already stopped
+    ///   earlier), so callers that need only a few results, such as a limit,
+    ///   can continue Region batch by Region batch instead of contacting every
+    ///   Region at once.
     /// - `concurrency`, when not zero, is the most Regions running the request
     ///   at once (default 16), so one large request cannot occupy every TiKV
     ///   at the same time.
+    /// - `background` lets other requests go first, and leaves TiKV's block
+    ///   cache as it is.
     pub async fn coprocessor(
         &mut self,
         tp: i64,
         data: Vec<u8>,
-        range: impl Into<BoundRange>,
+        ranges: impl IntoIterator<Item = impl Into<BoundRange>>,
         options: CoprocessorOptions,
     ) -> Result<Vec<CoprocessorResponse>> {
         let CoprocessorOptions {
             paging_size,
             max_regions,
             concurrency,
+            background,
         } = options;
         debug!("invoking transactional coprocessor request");
         self.check_allow_operation().await?;
         let timestamp = self.timestamp.clone();
         let keyspace = self.keyspace;
-        let (start, end) = range
-            .into()
-            .encode_keyspace(keyspace, KeyMode::Txn)
-            .into_keys();
-        let mut end = end.unwrap_or_default();
-        // The end of the first `max_regions` Regions, when it is inside the
-        // range.
+        // The ranges up to the end of the first `max_regions` Regions, and
+        // where the next Region starts if there is one.
+        let mut covered = Vec::new();
         let mut clipped = None;
-        if max_regions > 0 {
-            let mut at = start.clone();
-            for _ in 0..max_regions {
-                let region_end = self.rpc.region_for_key(&at).await?.end_key();
-                if region_end.is_empty() || (!end.is_empty() && region_end >= end) {
-                    at = end.clone();
-                    break;
+        let mut regions = 0;
+        'ranges: for range in ranges {
+            let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
+            let (start, end) = range.into_keys();
+            let end = end.unwrap_or_default();
+            // The next Region of the range to count, if they are limited.
+            let mut next = (max_regions > 0).then(|| start.clone());
+            while let Some(at) = next.take() {
+                if regions == max_regions {
+                    if at != start {
+                        covered.push((start.into(), at.clone().into()));
+                    }
+                    clipped = Some(at);
+                    break 'ranges;
                 }
-                at = region_end;
+                regions += 1;
+                let region_end = self.rpc.region_for_key(&at).await?.end_key();
+                let goes_on = !region_end.is_empty() && (end.is_empty() || region_end < end);
+                next = goes_on.then_some(region_end);
             }
-            if at != end {
-                end = at.clone();
-                clipped = Some(at);
-            }
+            covered.push((start.into(), end.into()));
         }
-        let request = new_coprocessor_request(
-            tp,
-            data,
-            start.into(),
-            end.into(),
-            timestamp.version(),
-            paging_size,
-        );
+        let mut request =
+            new_coprocessor_request(tp, data, covered, timestamp.version(), paging_size);
+        request.context = background.then(background_context);
         let plan = PlanBuilder::new(self.rpc.clone(), keyspace, request)
             .resolve_lock(
                 timestamp,
                 self.options.retry_options.lock_backoff.clone(),
                 keyspace,
             )
+            .preserve_shard()
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
             .concurrency(concurrency)
-            .merge(Collect)
+            .merge(CollectWithShard)
             .plan();
         let mut responses = plan.execute().await?;
         if let Some(resume) = clipped {
@@ -575,15 +581,19 @@ impl<PdC: PdClient> Transaction<PdC> {
                 Some(_) => {}
                 None => responses.push(CoprocessorResponse {
                     data: Vec::new(),
+                    start: resume.clone(),
+                    end: resume.clone(),
                     resume_key: Some(resume),
                 }),
             }
         }
         Ok(responses
             .into_iter()
-            .map(|mut resp| {
-                resp.resume_key = resp.resume_key.map(|k| k.truncate_keyspace(keyspace));
-                resp
+            .map(|resp| CoprocessorResponse {
+                data: resp.data,
+                start: resp.start.truncate_keyspace(keyspace),
+                end: resp.end.truncate_keyspace(keyspace),
+                resume_key: resp.resume_key.map(|k| k.truncate_keyspace(keyspace)),
             })
             .collect())
     }
@@ -2898,7 +2908,7 @@ mod tests {
             .coprocessor(
                 201,
                 b"plan".to_vec(),
-                vec![5u8]..vec![251u8],
+                [vec![5u8]..vec![251u8]],
                 CoprocessorOptions {
                     paging_size: 7,
                     ..Default::default()
@@ -2933,7 +2943,7 @@ mod tests {
                     .coprocessor(
                         201,
                         b"plan".to_vec(),
-                        vec![5u8]..vec![251u8],
+                        [vec![5u8]..vec![251u8]],
                         CoprocessorOptions {
                             paging_size: 7,
                             max_regions: n,
@@ -2955,6 +2965,120 @@ mod tests {
         );
         assert_eq!(capped(3).await, got);
         assert_eq!(capped(9).await, got);
+    }
+
+    #[tokio::test]
+    async fn test_coprocessor_over_several_ranges() {
+        use crate::proto::coprocessor;
+        use crate::transaction::CoprocessorOptions;
+
+        // The Regions are ..10, 10..250, 250,250.. (with a gap before the last
+        // one). Each request stops one key after its start.
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |req: &dyn Any| {
+                let req = req.downcast_ref::<coprocessor::Request>().unwrap();
+                let context = req.context.as_ref().unwrap();
+                assert!(context.region_id > 0);
+                assert_eq!(context.priority, kvrpcpb::CommandPri::Low as i32);
+                assert!(context.not_fill_cache);
+                let [range] = &req.ranges[..] else {
+                    panic!("{} ranges for a Region", req.ranges.len())
+                };
+                let mut resume = range.start.clone();
+                resume.push(0);
+                Ok(Box::new(coprocessor::Response {
+                    data: range.start.clone(),
+                    range: Some(coprocessor::KeyRange {
+                        start: range.start.clone(),
+                        end: resume,
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let run = |ranges: Vec<std::ops::Range<Vec<u8>>>, max_regions| {
+            let mut txn = Transaction::new(
+                Timestamp::from_version(42),
+                pd_client.clone(),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            async move {
+                let options = CoprocessorOptions {
+                    max_regions,
+                    background: true,
+                    ..Default::default()
+                };
+                let resps = txn.coprocessor(201, Vec::new(), ranges, options).await;
+                let key = |k: crate::Key| Vec::<u8>::from(k);
+                resps
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| {
+                        assert_eq!(r.data, key(r.start.clone()));
+                        (key(r.start), key(r.end), r.resume_key.map(key))
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let part = |start: &[u8], end: &[u8]| {
+            let resume = [start, &[0]].concat();
+            (start.to_vec(), end.to_vec(), Some(resume))
+        };
+        // In the order of the ranges, each of them by Region.
+        let ranges = vec![vec![20]..vec![30], vec![5]..vec![15], vec![100]..vec![110]];
+        let all = [
+            part(&[20], &[30]),
+            part(&[5], &[10]),
+            part(&[10], &[15]),
+            part(&[100], &[110]),
+        ];
+        assert_eq!(run(ranges.clone(), 0).await, all);
+        assert_eq!(run(ranges.clone(), 4).await, all);
+        // Up to a number of Regions, in the same order.
+        assert_eq!(run(ranges.clone(), 3).await, all[..3]);
+        assert_eq!(run(ranges.clone(), 2).await, all[..2]);
+        assert_eq!(run(ranges, 1).await, all[..1]);
+        assert_eq!(run(Vec::new(), 1).await, []);
+        // A range without an end has parts up to the last one, which has none.
+        let open = run(vec![vec![5]..Vec::new()], 0).await;
+        assert_eq!(open.last().unwrap().1, Vec::<u8>::new());
+    }
+
+    /// Without a limit of its own, a Region that answered for all of its part
+    /// leaves the rest to the next call.
+    #[tokio::test]
+    async fn test_coprocessor_says_where_the_next_range_starts() {
+        use crate::proto::coprocessor;
+        use crate::transaction::CoprocessorOptions;
+
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |req: &dyn Any| {
+                let req = req.downcast_ref::<coprocessor::Request>().unwrap();
+                // Nobody asked for it.
+                assert_eq!(req.context.as_ref().unwrap().priority, 0);
+                assert!(!req.context.as_ref().unwrap().not_fill_cache);
+                Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(42),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        for (max_regions, resume) in [(1, Some(vec![12u8])), (2, None)] {
+            let options = CoprocessorOptions {
+                max_regions,
+                ..Default::default()
+            };
+            let ranges = [vec![5u8]..vec![7u8], vec![12u8]..vec![13u8]];
+            let resps = txn.coprocessor(201, Vec::new(), ranges, options).await;
+            let resps = resps.unwrap();
+            assert_eq!(resps.len(), max_regions);
+            let last = resps.last().unwrap().resume_key.clone();
+            assert_eq!(last, resume.map(Into::into));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2995,7 +3119,7 @@ mod tests {
                 .coprocessor(
                     201,
                     b"plan".to_vec(),
-                    vec![5u8]..vec![251u8],
+                    [vec![5u8]..vec![251u8]],
                     CoprocessorOptions {
                         concurrency,
                         ..Default::default()

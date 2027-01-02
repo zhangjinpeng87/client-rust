@@ -33,6 +33,7 @@ const FORWARD: ScanPageOptions = ScanPageOptions {
     limit: 3,
     key_only: false,
     reverse: false,
+    background: false,
 };
 const REVERSE: ScanPageOptions = ScanPageOptions {
     reverse: true,
@@ -57,6 +58,8 @@ struct Cluster {
     requests: Mutex<Vec<(String, String, u32)>>,
     /// The stores that got them.
     asked: Mutex<Vec<StoreId>>,
+    /// Whether the requests were to let others go first, and to leave the block cache alone.
+    background: Mutex<Vec<(bool, bool)>>,
     interruption: Interruption,
 }
 
@@ -73,6 +76,7 @@ impl Cluster {
             leader: Mutex::new(1),
             requests: Mutex::default(),
             asked: Mutex::default(),
+            background: Mutex::default(),
             interruption: Box::new(|_, _| None),
         }
     }
@@ -133,6 +137,9 @@ impl Cluster {
         requests.push((readable(lower), readable(upper), scan.limit));
         let context = scan.context.as_ref().unwrap();
         assert!(!context.replica_read, "only the leader may answer");
+        let low = context.priority == kvrpcpb::CommandPri::Low as i32;
+        let mut background = self.background.lock().unwrap();
+        background.push((low, context.not_fill_cache));
         let store = context.peer.as_ref().unwrap();
         self.asked.lock().unwrap().push(store.store_id);
         if let Some(response) = (self.interruption)(requests.len(), store.store_id) {
@@ -289,11 +296,42 @@ async fn pages_add_up_to_the_range(
                     limit,
                     key_only,
                     reverse,
+                    background: false,
                 };
                 let found = all_pages(&cluster, range(start, end), options).await;
                 assert_eq!(found.unwrap(), expected, "{splits:?} {start} {end} {limit}");
             }
         }
+    }
+}
+
+/// Also when a request is sent again, as it is here after the region was split.
+#[tokio::test]
+async fn background_pages_let_other_requests_go_first() {
+    let split = |n, _| {
+        let error = errorpb::Error {
+            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+            ..Default::default()
+        };
+        (n == 1).then(|| {
+            Ok(kvrpcpb::ScanResponse {
+                region_error: Some(error),
+                ..Default::default()
+            })
+        })
+    };
+    let cluster = Arc::new(Cluster::new(IN_KEYSPACE, &["k10"]).interrupted(split));
+    for background in [false, true] {
+        cluster.background.lock().unwrap().clear();
+        let options = ScanPageOptions {
+            background,
+            ..FORWARD
+        };
+        let found = all_pages(&cluster, range("k00", "k05"), options).await;
+        assert_eq!(found.unwrap().len(), 5);
+        let sent = cluster.background.lock().unwrap().clone();
+        assert!(sent.len() >= 2);
+        assert!(sent.iter().all(|s| *s == (background, background)));
     }
 }
 
